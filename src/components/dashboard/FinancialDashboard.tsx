@@ -35,11 +35,22 @@ import {
   Legend,
 } from 'recharts';
 import { Comanda, Appointment, UserRole, Professional, Service } from '../../types';
-import { getTodayDateString } from '../../utils/date';
+import {
+  addDaysToDate,
+  getDaysInMonth,
+  getStudioDateParts,
+  getStudioMonthParts,
+  getTodayDateString,
+  getWeekdayFromDateString,
+  toStudioDateString,
+} from '../../utils/date';
 import {
   comandaInvolvesProfessional,
   getComandaRevenueForProfessional,
+  isAppointmentCoveredByClosedComanda,
 } from '../../utils/commissions';
+import { getComandaCashDate, getPaymentBreakdownFromComanda } from '../../utils/financialMetrics';
+import { fromCents, toCents } from '../../utils/money';
 
 interface FinancialDashboardProps {
   comandas?: Comanda[];
@@ -75,34 +86,35 @@ export const FinancialDashboard: React.FC<FinancialDashboardProps> = ({
 
   const todayStr = getTodayDateString();
 
-  // Mês e ano de referência para indicadores mensais
-  const now = useMemo(() => new Date(), []);
-  const currentYear = now.getFullYear();
-  const currentMonthNum = now.getMonth() + 1;
-  const currentYearMonth = `${currentYear}-${String(currentMonthNum).padStart(2, '0')}`;
+  // Mês e ano de referência em America/Sao_Paulo
+  const studioParts = useMemo(() => getStudioDateParts(), []);
+  const monthParts = useMemo(() => getStudioMonthParts(), []);
+  const currentYear = monthParts.year;
+  const currentMonthNum = monthParts.month;
+  const currentYearMonth = monthParts.prefix;
+  const prevYearMonth = useMemo(() => {
+    const prevDate = new Date(Date.UTC(monthParts.year, monthParts.monthIndex - 1, 15));
+    return `${prevDate.getUTCFullYear()}-${String(prevDate.getUTCMonth() + 1).padStart(2, '0')}`;
+  }, [monthParts]);
   const monthNames = [
     'Janeiro', 'Fevereiro', 'Março', 'Abril', 'Maio', 'Junho',
     'Julho', 'Agosto', 'Setembro', 'Outubro', 'Novembro', 'Dezembro'
   ];
-  const currentMonthName = monthNames[now.getMonth()];
-  const currentDayOfMonth = now.getDate();
-  const daysInCurrentMonth = new Date(currentYear, currentMonthNum, 0).getDate();
+  const currentMonthName = monthNames[monthParts.monthIndex];
+  const currentDayOfMonth = Number(studioParts.day);
+  const daysInCurrentMonth = getDaysInMonth(currentYear, currentMonthNum);
 
-  // Data base com navegação semanal
-  const baseDate = useMemo(() => {
-    const d = new Date();
-    d.setHours(12, 0, 0, 0);
-    d.setDate(d.getDate() + weekOffset * 7);
-    return d;
-  }, [weekOffset]);
+  // Data base com navegação semanal em America/Sao_Paulo
+  const anchorDateStr = useMemo(
+    () => addDaysToDate(todayStr, weekOffset * 7),
+    [todayStr, weekOffset]
+  );
 
   // Calcula os 7 dias da semana (Segunda a Domingo)
   const weekDays = useMemo(() => {
-    const currentDay = baseDate.getDay();
+    const currentDay = getWeekdayFromDateString(anchorDateStr);
     const distanceToMonday = currentDay === 0 ? -6 : 1 - currentDay;
-
-    const monday = new Date(baseDate);
-    monday.setDate(baseDate.getDate() + distanceToMonday);
+    const mondayStr = addDaysToDate(anchorDateStr, distanceToMonday);
 
     const days = [];
     const dayNames = ['Seg', 'Ter', 'Qua', 'Qui', 'Sex', 'Sáb', 'Dom'];
@@ -117,24 +129,20 @@ export const FinancialDashboard: React.FC<FinancialDashboardProps> = ({
     ];
 
     for (let i = 0; i < 7; i++) {
-      const d = new Date(monday);
-      d.setDate(monday.getDate() + i);
-      const year = d.getFullYear();
-      const month = String(d.getMonth() + 1).padStart(2, '0');
-      const day = String(d.getDate()).padStart(2, '0');
-      const dateStr = `${year}-${month}-${day}`;
+      const dateStr = addDaysToDate(mondayStr, i);
+      const [, monthStr, dayStr] = dateStr.split('-');
 
       days.push({
         name: dayNames[i],
         fullName: fullDayNames[i],
         dateStr,
-        dayNumber: d.getDate(),
-        monthNumber: d.getMonth() + 1,
+        dayNumber: Number(dayStr),
+        monthNumber: Number(monthStr),
         isToday: dateStr === todayStr,
       });
     }
     return days;
-  }, [baseDate, todayStr]);
+  }, [anchorDateStr, todayStr]);
 
   // Filtragem por profissional quando a role for 'profissional' (inclui comandas unificadas)
   const scopedComandas = useMemo(() => {
@@ -167,28 +175,56 @@ export const FinancialDashboard: React.FC<FinancialDashboardProps> = ({
   );
 
   // --------------------------------------------------------------------------
-  // KPIs MENSAIS E CONSOLIDADOS (Faturamento Mensal, Ticket Médio, Atendimentos)
+  // KPIs MENSAIS E CONSOLIDADOS (Regime de Caixa em America/Sao_Paulo)
   // --------------------------------------------------------------------------
   const monthlyMetrics = useMemo(() => {
-    // 1. Comandas fechadas no mês corrente
-    const monthComandas = scopedComandas.filter((c) => {
-      if (c.status !== 'fechada') return false;
-      const d = c.closedAt || c.createdAt || '';
-      return d.startsWith(currentYearMonth);
-    });
+    const allClosedComandas = scopedComandas.filter((c) => c.status === 'fechada');
+
+    // 1. Comandas fechadas no mês corrente e no mês anterior
+    const monthComandas = allClosedComandas.filter((c) =>
+      getComandaCashDate(c).startsWith(currentYearMonth)
+    );
+    const prevMonthComandas = allClosedComandas.filter((c) =>
+      getComandaCashDate(c).startsWith(prevYearMonth)
+    );
 
     // 2. Agendamentos no mês corrente (não cancelados)
-    const monthApps = scopedAppointments.filter((a) => {
-      return a.date && a.date.startsWith(currentYearMonth) && a.status !== 'cancelado';
-    });
+    const monthApps = scopedAppointments.filter(
+      (a) => toStudioDateString(a.date).startsWith(currentYearMonth) && a.status !== 'cancelado'
+    );
+    const prevMonthPaidApps = scopedAppointments.filter(
+      (a) =>
+        toStudioDateString(a.date).startsWith(prevYearMonth) &&
+        a.status !== 'cancelado' &&
+        a.paymentStatus === 'pago' &&
+        !isAppointmentCoveredByClosedComanda(a, allClosedComandas)
+    );
 
-    const revenueFromComandas = monthComandas.reduce((acc, c) => acc + getScopedComandaValue(c), 0);
-    const revenueFromApps = monthApps.reduce((acc, a) => acc + (a.price || 0), 0);
+    const uncoveredPaidApps = monthApps.filter(
+      (a) => a.paymentStatus === 'pago' && !isAppointmentCoveredByClosedComanda(a, allClosedComandas)
+    );
 
-    // Faturamento consolidado do mês
-    const faturamentoMensal = revenueFromComandas > 0 ? revenueFromComandas : revenueFromApps;
+    const revenueFromComandasCents = monthComandas.reduce(
+      (acc, c) => acc + Math.max(0, toCents(getScopedComandaValue(c))),
+      0
+    );
+    const uncoveredPaidCents = uncoveredPaidApps.reduce(
+      (acc, a) => acc + Math.max(0, toCents(a.price || 0)),
+      0
+    );
 
-    // Número de atendimentos no mês
+    const faturamentoMensal = fromCents(revenueFromComandasCents + uncoveredPaidCents);
+
+    const prevMonthRevenueCents =
+      prevMonthComandas.reduce((acc, c) => acc + Math.max(0, toCents(getScopedComandaValue(c))), 0) +
+      prevMonthPaidApps.reduce((acc, a) => acc + Math.max(0, toCents(a.price || 0)), 0);
+    const prevMonthRevenue = fromCents(prevMonthRevenueCents);
+    const deltaPct =
+      prevMonthRevenue > 0
+        ? ((faturamentoMensal - prevMonthRevenue) / prevMonthRevenue) * 100
+        : null;
+
+    const paidTransactions = monthComandas.length + uncoveredPaidApps.length;
     const numeroAtendimentos = monthApps.length > 0 ? monthApps.length : monthComandas.length;
 
     const concluidos = monthApps.filter((a) => a.status === 'concluido').length;
@@ -196,10 +232,8 @@ export const FinancialDashboard: React.FC<FinancialDashboardProps> = ({
       ? Math.round((concluidos / numeroAtendimentos) * 100)
       : 0;
 
-    // Ticket Médio
-    const ticketMedio = numeroAtendimentos > 0
-      ? faturamentoMensal / numeroAtendimentos
-      : 0;
+    // Ticket Médio sobre recebimentos realizados
+    const ticketMedio = paidTransactions > 0 ? faturamentoMensal / paidTransactions : 0;
 
     // Projeção do Mês (Ritmo diário projetado para 30/31 dias)
     const dailyPace = currentDayOfMonth > 0 ? faturamentoMensal / currentDayOfMonth : 0;
@@ -207,6 +241,8 @@ export const FinancialDashboard: React.FC<FinancialDashboardProps> = ({
 
     return {
       faturamentoMensal,
+      deltaPct,
+      paidTransactions,
       numeroAtendimentos,
       ticketMedio,
       taxaConclusao,
@@ -214,28 +250,42 @@ export const FinancialDashboard: React.FC<FinancialDashboardProps> = ({
       currentMonthName,
       currentYear,
     };
-  }, [scopedComandas, scopedAppointments, currentYearMonth, currentMonthName, currentYear, currentDayOfMonth, daysInCurrentMonth, getScopedComandaValue]);
+  }, [
+    scopedComandas,
+    scopedAppointments,
+    currentYearMonth,
+    prevYearMonth,
+    currentMonthName,
+    currentYear,
+    currentDayOfMonth,
+    daysInCurrentMonth,
+    getScopedComandaValue,
+  ]);
 
-  // 1. Dados do Gráfico de Linha (Faturamento Semanal)
+  // 1. Dados do Gráfico de Linha (Faturamento Semanal em Regime de Caixa)
   const weeklyLineData = useMemo(() => {
+    const allClosedComandas = scopedComandas.filter((c) => c.status === 'fechada');
+
     return weekDays.map((day) => {
-      // Comandas fechadas na data
-      const dayComandas = scopedComandas.filter((c) => {
-        if (c.status !== 'fechada') return false;
-        if (c.closedAt && c.closedAt.startsWith(day.dateStr)) return true;
-        if (c.createdAt && c.createdAt.startsWith(day.dateStr)) return true;
-        return false;
-      });
+      const dayComandas = allClosedComandas.filter((c) => getComandaCashDate(c) === day.dateStr);
+      const revenueFromComandasCents = dayComandas.reduce(
+        (acc, c) => acc + Math.max(0, toCents(getScopedComandaValue(c))),
+        0
+      );
 
-      const revenueFromComandas = dayComandas.reduce((acc, c) => acc + getScopedComandaValue(c), 0);
+      const dayApps = scopedAppointments.filter(
+        (a) => toStudioDateString(a.date) === day.dateStr && a.status !== 'cancelado'
+      );
+      const uncoveredPaidApps = dayApps.filter(
+        (a) => a.paymentStatus === 'pago' && !isAppointmentCoveredByClosedComanda(a, allClosedComandas)
+      );
+      const uncoveredPaidCents = uncoveredPaidApps.reduce(
+        (acc, a) => acc + Math.max(0, toCents(a.price || 0)),
+        0
+      );
 
-      // Agendamentos na data (faturamento previsto / realizado)
-      const dayApps = scopedAppointments.filter((a) => a.date === day.dateStr && a.status !== 'cancelado');
-      const revenueFromApps = dayApps.reduce((acc, a) => acc + (a.price || 0), 0);
-
-      // Faturamento consolidado
-      const faturamento = revenueFromComandas > 0 ? revenueFromComandas : revenueFromApps;
-      const transacoes = dayComandas.length > 0 ? dayComandas.length : dayApps.length;
+      const faturamento = fromCents(revenueFromComandasCents + uncoveredPaidCents);
+      const transacoes = dayComandas.length + uncoveredPaidApps.length;
 
       return {
         name: day.name,
@@ -252,53 +302,45 @@ export const FinancialDashboard: React.FC<FinancialDashboardProps> = ({
 
   // 2. Dados do Gráfico de Rosca (Distribuição de Pagamentos: PIX, Cartão, Dinheiro)
   const paymentDistributionData = useMemo<PaymentSlice[]>(() => {
-    // Analisa comandas fechadas da semana (ou todas as disponíveis)
     const startDate = weekDays[0]?.dateStr || '';
     const endDate = weekDays[6]?.dateStr || '';
+    const isProScoped = currentRole === 'profissional' && Boolean(currentProfessional);
 
     const periodComandas = scopedComandas.filter((c) => {
       if (c.status !== 'fechada') return false;
-      const date = c.closedAt || c.createdAt || '';
-      return date >= startDate && date <= `${endDate} 23:59:59`;
+      const cashDate = getComandaCashDate(c);
+      return cashDate >= startDate && cashDate <= endDate;
     });
 
-    // Se a semana corrente não possuir comandas, agrega de todas as comandas fechadas
-    const targetComandas = periodComandas.length > 0
-      ? periodComandas
-      : scopedComandas.filter((c) => c.status === 'fechada');
-
-    let pixSum = 0;
+    let pixCents = 0;
     let pixCount = 0;
-    let cardSum = 0;
+    let cardCents = 0;
     let cardCount = 0;
-    let cashSum = 0;
+    let cashCents = 0;
     let cashCount = 0;
 
-    targetComandas.forEach((cmd) => {
-      const val = getScopedComandaValue(cmd);
-      const method = cmd.paymentMethod;
-      if (method === 'pix') {
-        pixSum += val;
+    periodComandas.forEach((cmd) => {
+      const scopedCents = isProScoped ? toCents(getScopedComandaValue(cmd)) : undefined;
+      const parts = getPaymentBreakdownFromComanda(cmd, scopedCents);
+
+      if (parts.pix > 0) {
+        pixCents += parts.pix;
         pixCount += 1;
-      } else if (method === 'cartao_credito' || method === 'cartao_debito') {
-        cardSum += val;
+      }
+      const cmdCardCents = parts.cartao_credito + parts.cartao_debito;
+      if (cmdCardCents > 0) {
+        cardCents += cmdCardCents;
         cardCount += 1;
-      } else if (method === 'dinheiro') {
-        cashSum += val;
+      }
+      if (parts.dinheiro > 0) {
+        cashCents += parts.dinheiro;
         cashCount += 1;
-      } else {
-        // Padrão de distribuição estimada se não especificado
-        pixSum += val * 0.55;
-        cardSum += val * 0.35;
-        cashSum += val * 0.1;
-        pixCount += 1;
       }
     });
 
-    const totalVal = pixSum + cardSum + cashSum;
+    const totalCents = pixCents + cardCents + cashCents;
 
-    // Se ainda não houver movimentação registrada, retorna distribuição zerada
-    if (totalVal === 0) {
+    if (totalCents === 0) {
       return [
         {
           name: 'PIX',
@@ -334,32 +376,32 @@ export const FinancialDashboard: React.FC<FinancialDashboardProps> = ({
       {
         name: 'PIX',
         key: 'pix',
-        value: Math.round(pixSum),
+        value: fromCents(pixCents),
         count: pixCount,
-        percentage: Math.round((pixSum / totalVal) * 100),
+        percentage: Math.round((pixCents / totalCents) * 100),
         color: '#10b981',
         icon: QrCode,
       },
       {
         name: 'Cartão (Crédito/Débito)',
         key: 'cartao',
-        value: Math.round(cardSum),
+        value: fromCents(cardCents),
         count: cardCount,
-        percentage: Math.round((cardSum / totalVal) * 100),
+        percentage: Math.round((cardCents / totalCents) * 100),
         color: '#6366f1',
         icon: CreditCard,
       },
       {
         name: 'Dinheiro',
         key: 'dinheiro',
-        value: Math.round(cashSum),
+        value: fromCents(cashCents),
         count: cashCount,
-        percentage: Math.round((cashSum / totalVal) * 100),
+        percentage: Math.round((cashCents / totalCents) * 100),
         color: '#f59e0b',
         icon: Banknote,
       },
     ];
-  }, [weekDays, scopedComandas, getScopedComandaValue]);
+  }, [weekDays, scopedComandas, currentRole, currentProfessional, getScopedComandaValue]);
 
   // Resumo de KPIs Semanais
   const totalWeeklyRevenue = useMemo(() => {
@@ -460,10 +502,30 @@ export const FinancialDashboard: React.FC<FinancialDashboardProps> = ({
             </div>
 
             <div className="pt-2 border-t border-emerald-100/70 flex items-center justify-between text-[11px]">
-              <span className="inline-flex items-center gap-1 font-bold text-emerald-700 bg-emerald-100/80 px-2 py-0.5 rounded-md">
-                <ArrowUpRight className="w-3.5 h-3.5" />
-                <span>+14.8%</span>
-              </span>
+              {monthlyMetrics.deltaPct !== null ? (
+                <span
+                  className={`inline-flex items-center gap-1 font-bold px-2 py-0.5 rounded-md ${
+                    monthlyMetrics.deltaPct >= 0
+                      ? 'text-emerald-700 bg-emerald-100/80'
+                      : 'text-rose-700 bg-rose-100/80'
+                  }`}
+                >
+                  {monthlyMetrics.deltaPct >= 0 ? (
+                    <ArrowUpRight className="w-3.5 h-3.5" />
+                  ) : (
+                    <ArrowDownRight className="w-3.5 h-3.5" />
+                  )}
+                  <span>
+                    {monthlyMetrics.deltaPct >= 0 ? '+' : ''}
+                    {monthlyMetrics.deltaPct.toFixed(1)}%
+                  </span>
+                </span>
+              ) : (
+                <span className="inline-flex items-center gap-1 font-bold text-emerald-700 bg-emerald-100/80 px-2 py-0.5 rounded-md">
+                  <CheckCircle2 className="w-3.5 h-3.5" />
+                  <span>{monthlyMetrics.paidTransactions} receb.</span>
+                </span>
+              )}
               <span className="text-slate-500 text-[11px] truncate">
                 {monthlyMetrics.currentMonthName} {monthlyMetrics.currentYear}
               </span>

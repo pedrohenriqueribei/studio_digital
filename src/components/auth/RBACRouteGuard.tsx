@@ -196,20 +196,40 @@ export const RBACRouteGuard: React.FC<RBACRouteGuardProps> = ({ children }) => {
       return <UnifiedLoginPage />;
     }
 
-    if (userRole === 'professional' && !isSuperAdminAuthenticated && activeClaims?.role !== 'tenant_manager') {
+    const isSuperAdmin =
+      isSuperAdminAuthenticated ||
+      userRole === 'super_admin' ||
+      activeClaims?.role === 'super_admin' ||
+      activeClaims?.email?.toLowerCase() === 'pedro.projetos0770@gmail.com';
+
+    const isAllowedManager =
+      isSuperAdmin ||
+      activeClaims?.role === 'tenant_manager' ||
+      userRole === 'tenant_manager' ||
+      (currentRole === 'gerente' && userRole !== 'professional' && activeClaims?.role !== 'professional');
+
+    const hasTenantMismatch =
+      !isSuperAdmin &&
+      Boolean(activeClaims?.tenant_id) &&
+      Boolean(currentBusiness?.id) &&
+      activeClaims?.tenant_id !== currentBusiness?.id;
+
+    if (!isAllowedManager || currentRole === 'profissional' || activeClaims?.role === 'professional' || hasTenantMismatch) {
       return (
         <div className="min-h-screen bg-slate-950 text-slate-100 flex flex-col justify-between p-6">
           <div className="max-w-md w-full mx-auto my-auto bg-slate-900 border border-slate-800 rounded-3xl p-8 shadow-2xl space-y-4 text-center">
             <AlertCircle className="w-12 h-12 text-amber-500 mx-auto" />
             <h2 className="text-xl font-bold text-white">Área Exclusiva do Gerente</h2>
             <p className="text-xs text-slate-400">
-              Profissionais não têm acesso ao painel gerencial ou financeiro completo do studio.
+              {hasTenantMismatch
+                ? 'Sua sessão pertence a outro estabelecimento (isolamento multi-tenant).'
+                : 'Profissionais não têm acesso ao painel gerencial ou financeiro completo do studio.'}
             </p>
             <button
-              onClick={() => navigateTo('/app/profissional/agenda')}
+              onClick={() => navigateTo(hasTenantMismatch ? '/login' : '/app/profissional/agenda')}
               className="w-full py-2.5 bg-blue-600 hover:bg-blue-500 text-white font-bold text-xs rounded-xl cursor-pointer"
             >
-              Ir para Minha Agenda de Atendimentos
+              {hasTenantMismatch ? 'Voltar para Login' : 'Ir para Minha Agenda de Atendimentos'}
             </button>
           </div>
         </div>

@@ -30,7 +30,7 @@ import { useApp } from '../../context/AppContext';
 import { Client, ClientRegistrationData } from '../../types';
 import { findDuplicateClientByPhone, isClientProfileComplete } from '../../utils/clientValidation';
 import { collection, getDocs } from 'firebase/firestore';
-import { db } from '../../firebase';
+import { auth, db } from '../../firebase';
 
 // Helper to compress and center-crop avatar image into a 500x500 square data URL
 const compressAndResizeImage = (fileOrBlob: Blob, maxSize = 500, quality = 0.85): Promise<string> => {
@@ -367,8 +367,8 @@ export const ClientSignupPage: React.FC = () => {
         // 1. Consulta em memória
         let found = findDuplicateClientByPhone(clients, formData.phone);
 
-        // 2. Consulta de contingência no Firestore
-        if (!found) {
+        // 2. Consulta de contingência no Firestore (somente quando autenticado)
+        if (!found && auth.currentUser) {
           try {
             const snap = await getDocs(collection(db, 'clients'));
             const list: Client[] = [];
@@ -423,8 +423,8 @@ export const ClientSignupPage: React.FC = () => {
       // 1. Procurar na lista local de clientes em memória
       let found = findDuplicateClientByPhone(clients, verifyPhone);
 
-      // 2. Fallback direto ao Firestore caso a lista em memória ainda não esteja sincronizada
-      if (!found) {
+      // 2. Fallback direto ao Firestore caso autenticado e ainda não sincronizado
+      if (!found && auth.currentUser) {
         try {
           const snap = await getDocs(collection(db, 'clients'));
           const firestoreClients: Client[] = [];

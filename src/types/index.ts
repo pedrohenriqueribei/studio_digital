@@ -19,6 +19,8 @@ export type BusinessType = 'clinica_estetica' | 'salao_beleza' | 'barbearia';
 
 export type TenantStatus = 'ativo' | 'degustacao' | 'suspenso';
 
+export type PaymentMethodType = 'pix' | 'cartao_credito' | 'cartao_debito' | 'dinheiro';
+
 export interface SaaSPlan {
   id: string;
   name: string;
@@ -58,6 +60,7 @@ export interface Business {
   managerEmail?: string;
   managerPassword?: string;
   // Suporte a Multi-Unidades & Rede de Estabelecimentos
+  ownerUid?: string;
   ownerEmail?: string;
   ownerName?: string;
   isHeadquarters?: boolean;
@@ -122,11 +125,11 @@ export interface AvailabilityConfig extends AvailabilityPeriod {
   // Aliased for full backwards compatibility
 }
 
-
 export interface Professional {
   id: string;
   businessId: string;
   tenant_id?: string;
+  ownerUid?: string;
   name: string;
   email: string;
   password?: string;
@@ -174,6 +177,7 @@ export interface Appointment {
   businessId: string;
   tenant_id?: string;
   clientId: string;
+  clientUid?: string;
   clientName: string;
   clientPhone: string;
   clientEmail?: string;
@@ -187,6 +191,7 @@ export interface Appointment {
   endTime: string; // HH:mm
   status: AppointmentStatus;
   price: number;
+  commissionPercentage?: number;
   paymentStatus: 'pendente' | 'pago';
   notes?: string;
   rating?: number; // 1 to 5
@@ -205,6 +210,7 @@ export interface Review {
   tenant_id?: string;
   appointmentId: string;
   clientId: string;
+  clientUid?: string;
   clientName: string;
   clientAvatar?: string;
   professionalId: string;
@@ -225,10 +231,10 @@ export interface ClientNote {
 }
 
 export interface ClientPreferences {
-  cutTypes?: string[];         // Ex: ["Degradê navalhado", "Long Bob em camadas", "Fade americano"]
-  preferredColors?: string[];   // Ex: ["Castanho Iluminado 7.1", "Loiro Pérola", "Esmalte Vermelho Carmim"]
-  allergies?: string[];        // Ex: ["Alergia a amônia", "Sensibilidade a esmalte comum", "Látex"]
-  generalNotes?: string;       // Ex: "Prefere água morna, café sem açúcar"
+  cutTypes?: string[];
+  preferredColors?: string[];
+  allergies?: string[];
+  generalNotes?: string;
 }
 
 export type ClientTagPreset = 'VIP' | 'Novo' | 'Recorrente' | 'Com débito';
@@ -239,14 +245,15 @@ export interface Client {
   id: string;
   businessId: string;
   tenant_id?: string;
+  ownerUid?: string;
   name: string;
   phone: string;
   email: string;
   password?: string;
   photoURL?: string;
-  birthDay?: number;   // 1 a 31
-  birthMonth?: number; // 1 a 12
-  birthDateFormatted?: string; // "DD/MM"
+  birthDay?: number;
+  birthMonth?: number;
+  birthDateFormatted?: string;
   emailVerified?: boolean;
   totalVisits: number;
   totalSpent: number;
@@ -254,7 +261,7 @@ export interface Client {
   preferredProfessionalId?: string;
   preferredProfessionalName?: string;
   notes?: string;
-  tags?: string[]; // Segmentação rápida: 'VIP', 'Novo', 'Recorrente', 'Com débito'
+  tags?: string[];
   preferences?: ClientPreferences;
   importantNotes?: ClientNote[];
   status?: ClientProfileStatus | string;
@@ -297,6 +304,7 @@ export interface LoyaltyMilestoneNotification {
   businessId: string;
   tenant_id?: string;
   clientId: string;
+  clientUid?: string;
   clientName: string;
   clientEmail?: string;
   clientPhone?: string;
@@ -333,6 +341,18 @@ export interface ClientRegistrationData {
   existingClientId?: string;
 }
 
+export type CommissionPayoutStatus = 'pendente' | 'pago';
+
+export interface ComandaPayment {
+  id: string;
+  method: PaymentMethodType;
+  amount: number;
+  feePercent?: number;
+  feeAmount?: number;
+  paidAt: string;
+  reference?: string;
+}
+
 export interface ComandaItem {
   id: string;
   name: string;
@@ -345,10 +365,14 @@ export interface ComandaItem {
   professionalName?: string;
   commissionPercentage?: number;
   commissionValue?: number;
+  netAmount?: number;
+  payoutStatus?: CommissionPayoutStatus;
+  payoutId?: string;
+  payoutAt?: string;
   appointmentId?: string;
 }
 
-export type ComandaStatus = 'aberta' | 'fechada' | 'cancelada';
+export type ComandaStatus = 'aberta' | 'fechada' | 'cancelada' | 'estornada';
 
 export interface Comanda {
   id: string;
@@ -357,6 +381,7 @@ export interface Comanda {
   appointmentId?: string;
   appointmentIds?: string[];
   bookingGroupId?: string;
+  clientUid?: string;
   clientName: string;
   clientPhone: string;
   professionalId: string;
@@ -365,13 +390,44 @@ export interface Comanda {
   items: ComandaItem[];
   subtotal: number;
   discount: number;
+  surcharge?: number;
   total: number;
-  paymentMethod?: 'pix' | 'cartao_credito' | 'cartao_debito' | 'dinheiro';
+  paymentMethod?: PaymentMethodType;
+  payments?: ComandaPayment[];
+  cardFeeTotal?: number;
+  commissionTotal?: number;
+  commissionPayoutStatus?: 'pendente' | 'parcial' | 'pago';
   status: ComandaStatus;
   createdAt: string;
   closedAt?: string;
+  closedByUserId?: string;
   canceledAt?: string;
   cancelReason?: string;
+  refundedAt?: string;
+  refundReason?: string;
+  refundedByUserId?: string;
+}
+
+export interface CommissionPayout {
+  id: string;
+  businessId: string;
+  tenant_id?: string;
+  professionalId: string;
+  professionalName: string;
+  periodStart?: string;
+  periodEnd?: string;
+  totalAmount: number;
+  itemsCount: number;
+  itemKeys: string[];
+  comandaIds: string[];
+  paymentMethod: PaymentMethodType;
+  reference?: string;
+  notes?: string;
+  paidAt: string;
+  paidByUserId?: string;
+  paidByName?: string;
+  status: 'concluido';
+  createdAt: string;
 }
 
 export interface NotificationItem {
@@ -384,38 +440,37 @@ export interface NotificationItem {
 }
 
 export type VirtualQueueStatus =
-  | 'aguardando'      // Na fila de espera
-  | 'chamado'         // Chamado no painel / TV
-  | 'em_atendimento'  // Procedimento em andamento (comanda aberta)
-  | 'concluido'       // Finalizado
-  | 'desistiu'        // Cliente desistiu
-  | 'cancelado';      // Cancelado pela recepção
+  | 'aguardando'
+  | 'chamado'
+  | 'em_atendimento'
+  | 'concluido'
+  | 'desistiu'
+  | 'cancelado';
 
 export interface VirtualQueueItem {
   id: string;
   businessId: string;
   tenant_id?: string;
-  ticketNumber: string;            // Ex: "A01", "B02", "S03"
-  clientId?: string;               // Se for cliente cadastrado
+  ticketNumber: string;
+  clientId?: string;
   clientName: string;
   clientPhone?: string;
   serviceId: string;
   serviceName: string;
-  serviceDuration: number;         // Em minutos
+  serviceDuration: number;
   servicePrice: number;
-  professionalId?: string;         // Profissional desejado pelo cliente
+  professionalId?: string;
   professionalName?: string;
-  anyProfessional: boolean;        // Se aceita qualquer profissional disponível
-  assignedProfessionalId?: string; // Profissional que efetivamente assumiu o atendimento
+  anyProfessional: boolean;
+  assignedProfessionalId?: string;
   assignedProfessionalName?: string;
   status: VirtualQueueStatus;
   estimatedWaitMinutes: number;
   priorityAlert?: 'normal' | 'gap_curto' | 'proximo_de_agendamento';
-  joinedAt: string;                // ISO
-  calledAt?: string;               // ISO
-  startedAt?: string;              // ISO
-  completedAt?: string;            // ISO
-  comandaId?: string;              // ID da comanda aberta no Caixa
+  joinedAt: string;
+  calledAt?: string;
+  startedAt?: string;
+  completedAt?: string;
+  comandaId?: string;
   notes?: string;
 }
-

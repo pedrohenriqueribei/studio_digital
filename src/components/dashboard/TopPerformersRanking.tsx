@@ -26,6 +26,9 @@ import {
   getComandaRevenueForProfessional,
   isAppointmentCoveredByClosedComanda,
 } from '../../utils/commissions';
+import { getStudioMonthParts, toStudioDateString } from '../../utils/date';
+import { getComandaCashDate } from '../../utils/financialMetrics';
+import { calcPercentCents, fromCents, toCents } from '../../utils/money';
 
 interface TopPerformersRankingProps {
   appointments: Appointment[];
@@ -49,14 +52,14 @@ export const TopPerformersRanking: React.FC<TopPerformersRankingProps> = ({
   const [activeView, setActiveView] = useState<'both' | 'professionals' | 'services'>('both');
   const [monthOffset, setMonthOffset] = useState<number>(0); // 0 = mês atual, -1 = mês anterior
 
-  // Calcula o mês de referência
+  // Calcula o mês de referência em America/Sao_Paulo sem drift de fuso
   const { currentMonthPrefix, monthLabel, isCurrentMonth } = useMemo(() => {
-    const d = new Date();
-    d.setDate(1);
-    d.setMonth(d.getMonth() + monthOffset);
+    const baseMonth = getStudioMonthParts();
+    const targetUtc = new Date(Date.UTC(baseMonth.year, baseMonth.monthIndex + monthOffset, 15));
 
-    const yyyy = d.getFullYear();
-    const mm = String(d.getMonth() + 1).padStart(2, '0');
+    const yyyy = targetUtc.getUTCFullYear();
+    const monthIdx = targetUtc.getUTCMonth();
+    const mm = String(monthIdx + 1).padStart(2, '0');
     const monthNames = [
       'Janeiro',
       'Fevereiro',
@@ -74,7 +77,7 @@ export const TopPerformersRanking: React.FC<TopPerformersRankingProps> = ({
 
     return {
       currentMonthPrefix: `${yyyy}-${mm}`,
-      monthLabel: `${monthNames[d.getMonth()]} de ${yyyy}`,
+      monthLabel: `${monthNames[monthIdx]} de ${yyyy}`,
       isCurrentMonth: monthOffset === 0,
     };
   }, [monthOffset]);
@@ -82,18 +85,21 @@ export const TopPerformersRanking: React.FC<TopPerformersRankingProps> = ({
   // Filtra agendamentos do mês de referência (não cancelados)
   const monthAppointments = useMemo(() => {
     return appointments.filter(
-      (a) => a.date && a.date.startsWith(currentMonthPrefix) && a.status !== 'cancelado'
+      (a) => toStudioDateString(a.date).startsWith(currentMonthPrefix) && a.status !== 'cancelado'
     );
   }, [appointments, currentMonthPrefix]);
 
-  // Comandas fechadas do mês de referência
+  const allClosedComandas = useMemo(
+    () => comandas.filter((c) => c.status === 'fechada'),
+    [comandas]
+  );
+
+  // Comandas fechadas do mês de referência (regime de caixa)
   const closedMonthComandas = useMemo(() => {
-    return comandas.filter((c) => {
-      if (c.status !== 'fechada') return false;
-      const dateStr = (c.closedAt || c.createdAt || '').slice(0, 7);
-      return dateStr === currentMonthPrefix;
-    });
-  }, [comandas, currentMonthPrefix]);
+    return allClosedComandas.filter((c) =>
+      getComandaCashDate(c).startsWith(currentMonthPrefix)
+    );
+  }, [allClosedComandas, currentMonthPrefix]);
 
   // Se não houver dados reais no mês (ex: estúdio recém-criado), exibe zerado
   const hasRealMonthData = monthAppointments.length > 0 || closedMonthComandas.length > 0;
@@ -110,8 +116,8 @@ export const TopPerformersRanking: React.FC<TopPerformersRankingProps> = ({
           professional: Professional;
           volume: number;
           completedVolume: number;
-          revenue: number;
-          commission: number;
+          revenueCents: number;
+          commissionCents: number;
         }
       >();
 
@@ -122,8 +128,8 @@ export const TopPerformersRanking: React.FC<TopPerformersRankingProps> = ({
             professional: pro,
             volume: 0,
             completedVolume: 0,
-            revenue: 0,
-            commission: 0,
+            revenueCents: 0,
+            commissionCents: 0,
           });
         }
       });
@@ -147,7 +153,7 @@ export const TopPerformersRanking: React.FC<TopPerformersRankingProps> = ({
             totalEarningsMonth: 0,
             appointmentsCountMonth: 0,
           };
-          entry = { professional: pro, volume: 0, completedVolume: 0, revenue: 0, commission: 0 };
+          entry = { professional: pro, volume: 0, completedVolume: 0, revenueCents: 0, commissionCents: 0 };
           map.set(proId, entry);
         }
         return entry;
@@ -166,13 +172,13 @@ export const TopPerformersRanking: React.FC<TopPerformersRankingProps> = ({
           const share = getComandaRevenueForProfessional(cmd, proId, services, professionals);
           if (share.hasParticipation) {
             const entry = ensureEntry(proId, cmd.professionalName, cmd.businessId);
-            entry.revenue += share.revenue;
-            entry.commission += share.commission;
+            entry.revenueCents += toCents(share.revenue);
+            entry.commissionCents += toCents(share.commission);
           }
         });
       });
 
-      // 2) Volume da agenda + agendamentos ainda não cobertos por comanda fechada
+      // 2) Volume da agenda + agendamentos pagos avulsos ainda não cobertos por comanda fechada
       monthAppointments.forEach((a) => {
         if (!a.professionalId) return;
         const item = ensureEntry(a.professionalId, a.professionalName, a.businessId);
@@ -182,17 +188,20 @@ export const TopPerformersRanking: React.FC<TopPerformersRankingProps> = ({
           item.completedVolume += 1;
         }
 
-        if (!isAppointmentCoveredByClosedComanda(a, closedMonthComandas)) {
+        if (a.paymentStatus === 'pago' && !isAppointmentCoveredByClosedComanda(a, allClosedComandas)) {
           const srv = services.find((s) => s.id === a.serviceId);
-          const pct = srv?.commissionPercentage ?? item.professional.commissionPercentage ?? 40;
-          const price = a.price || 0;
-          item.revenue += price;
-          item.commission += (price * pct) / 100;
+          const pct =
+            typeof a.commissionPercentage === 'number'
+              ? a.commissionPercentage
+              : srv?.commissionPercentage ?? item.professional.commissionPercentage ?? 40;
+          const priceCents = Math.max(0, toCents(a.price || 0));
+          item.revenueCents += priceCents;
+          item.commissionCents += calcPercentCents(priceCents, pct);
         }
       });
 
       const list = Array.from(map.values())
-        .sort((a, b) => b.volume - a.volume || b.revenue - a.revenue)
+        .sort((a, b) => b.volume - a.volume || b.revenueCents - a.revenueCents)
         .slice(0, 5);
 
       const maxVolume = list[0]?.volume || 1;
@@ -203,8 +212,8 @@ export const TopPerformersRanking: React.FC<TopPerformersRankingProps> = ({
         professional: item.professional,
         volume: item.volume,
         completedVolume: item.completedVolume,
-        revenue: item.revenue,
-        commission: item.commission,
+        revenue: fromCents(item.revenueCents),
+        commission: fromCents(item.commissionCents),
         percentageOfTotal: Math.round((item.volume / totalAppointmentsInMonth) * 100),
         relativeProgress: Math.min(100, Math.round((item.volume / maxVolume) * 100)),
         isSimulated: false,
@@ -227,7 +236,7 @@ export const TopPerformersRanking: React.FC<TopPerformersRankingProps> = ({
       relativeProgress: 0,
       isSimulated: false,
     }));
-  }, [hasRealMonthData, monthAppointments, closedMonthComandas, professionals, services]);
+  }, [hasRealMonthData, monthAppointments, closedMonthComandas, allClosedComandas, professionals, services]);
 
   // =========================================================================
   // 2. RANKING DOS 5 SERVIÇOS MAIS PROCURADOS DO MÊS
@@ -239,7 +248,7 @@ export const TopPerformersRanking: React.FC<TopPerformersRankingProps> = ({
         {
           service: Service;
           volume: number;
-          revenue: number;
+          revenueCents: number;
         }
       >();
 
@@ -249,7 +258,7 @@ export const TopPerformersRanking: React.FC<TopPerformersRankingProps> = ({
           map.set(srv.id, {
             service: srv,
             volume: 0,
-            revenue: 0,
+            revenueCents: 0,
           });
         }
       });
@@ -278,14 +287,18 @@ export const TopPerformersRanking: React.FC<TopPerformersRankingProps> = ({
               allowedProfessionalIds: [],
               active: true,
             };
-            item = { service: srv, volume: 0, revenue: 0 };
+            item = { service: srv, volume: 0, revenueCents: 0 };
             map.set(srvId, item);
           }
 
           if (!it.appointmentId) {
             item.volume += it.quantity || 1;
           }
-          item.revenue += (it.price || 0) * (it.quantity || 1) * factor;
+          const itemNetCents =
+            typeof it.netAmount === 'number'
+              ? toCents(it.netAmount)
+              : Math.round(toCents((it.price || 0) * (it.quantity || 1)) * factor);
+          item.revenueCents += Math.max(0, itemNetCents);
         });
       });
 
@@ -305,18 +318,18 @@ export const TopPerformersRanking: React.FC<TopPerformersRankingProps> = ({
             allowedProfessionalIds: [],
             active: true,
           };
-          item = { service: srv, volume: 0, revenue: 0 };
+          item = { service: srv, volume: 0, revenueCents: 0 };
           map.set(a.serviceId, item);
         }
 
         item.volume += 1;
-        if (!isAppointmentCoveredByClosedComanda(a, closedMonthComandas)) {
-          item.revenue += a.price || 0;
+        if (a.paymentStatus === 'pago' && !isAppointmentCoveredByClosedComanda(a, allClosedComandas)) {
+          item.revenueCents += Math.max(0, toCents(a.price || 0));
         }
       });
 
       const list = Array.from(map.values())
-        .sort((a, b) => b.volume - a.volume || b.revenue - a.revenue)
+        .sort((a, b) => b.volume - a.volume || b.revenueCents - a.revenueCents)
         .slice(0, 5);
 
       const maxVolume = list[0]?.volume || 1;
@@ -326,7 +339,7 @@ export const TopPerformersRanking: React.FC<TopPerformersRankingProps> = ({
         rank: idx + 1,
         service: item.service,
         volume: item.volume,
-        revenue: item.revenue,
+        revenue: fromCents(item.revenueCents),
         percentageOfTotal: Math.round((item.volume / totalAppointmentsInMonth) * 100),
         relativeProgress: Math.min(100, Math.round((item.volume / maxVolume) * 100)),
         isSimulated: false,
@@ -347,7 +360,7 @@ export const TopPerformersRanking: React.FC<TopPerformersRankingProps> = ({
       relativeProgress: 0,
       isSimulated: false,
     }));
-  }, [hasRealMonthData, monthAppointments, closedMonthComandas, services]);
+  }, [hasRealMonthData, monthAppointments, closedMonthComandas, allClosedComandas, services]);
 
   // Renderizador do selo de pódio (1º, 2º, 3º lugar e demais)
   const renderRankBadge = (rank: number) => {

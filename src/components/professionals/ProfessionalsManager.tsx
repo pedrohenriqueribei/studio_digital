@@ -20,18 +20,30 @@ import {
   EyeOff,
   Key,
   Star,
+  Wallet,
+  History,
+  CheckCircle2,
+  AlertCircle,
 } from 'lucide-react';
 import { useApp } from '../../context/AppContext';
-import { Professional, UserRole } from '../../types';
+import { PaymentMethodType, Professional, UserRole } from '../../types';
 import { slugify } from '../../utils/slugify';
 import { MaskedInput } from '../ui/MaskedInput';
 import { maskPhone } from '../../utils/masks';
+import { computeProfessionalCommissionBalances } from '../../utils/commissions';
+import { toCents, fromCents } from '../../utils/money';
+import { formatDateBR } from '../../utils/date';
 
 export const ProfessionalsManager: React.FC = () => {
   const {
     activeProfessionals,
+    activeComandas,
+    activeAppointments,
+    activeServices,
+    activeCommissionPayouts,
     addProfessional,
     updateProfessional,
+    settleProfessionalCommissions,
     currentBusiness,
     currentRole,
     switchRole,
@@ -44,8 +56,20 @@ export const ProfessionalsManager: React.FC = () => {
   const [copiedProId, setCopiedProId] = useState<string | null>(null);
   const [isModalOpen, setIsModalOpen] = useState(false);
   const [editingPro, setEditingPro] = useState<Professional | null>(null);
+  const [viewMode, setViewMode] = useState<'equipe' | 'historico'>('equipe');
+  const [bannerError, setBannerError] = useState<string | null>(null);
+
+  const [payoutModalPro, setPayoutModalPro] = useState<Professional | null>(null);
+  const [selectedItemKeys, setSelectedItemKeys] = useState<string[]>([]);
+  const [payoutMethod, setPayoutMethod] = useState<PaymentMethodType>('pix');
+  const [payoutReference, setPayoutReference] = useState('');
+  const [payoutNotes, setPayoutNotes] = useState('');
+  const [payoutError, setPayoutError] = useState<string | null>(null);
+  const [payoutSubmitting, setPayoutSubmitting] = useState(false);
+  const [payoutSuccessMsg, setPayoutSuccessMsg] = useState<string | null>(null);
 
   const nameInputRef = useRef<HTMLInputElement>(null);
+  const canManageTeam = currentRole !== 'profissional' && currentRole !== 'client';
 
   // Auto-foco imediato no campo Nome ao abrir a modal
   useEffect(() => {
@@ -56,6 +80,81 @@ export const ProfessionalsManager: React.FC = () => {
       return () => clearTimeout(timer);
     }
   }, [isModalOpen]);
+
+  const commissionBalances = React.useMemo(() => {
+    return computeProfessionalCommissionBalances(
+      activeComandas,
+      activeAppointments,
+      activeServices,
+      activeProfessionals
+    );
+  }, [activeComandas, activeAppointments, activeServices, activeProfessionals]);
+
+  const totalPendingAllPros = React.useMemo(() => {
+    return fromCents(
+      Object.values(commissionBalances).reduce((acc, b) => acc + toCents(b.pendingAmount), 0)
+    );
+  }, [commissionBalances]);
+
+  const totalPaidAllPros = React.useMemo(() => {
+    return fromCents(
+      Object.values(commissionBalances).reduce((acc, b) => acc + toCents(b.paidAmount), 0)
+    );
+  }, [commissionBalances]);
+
+  const openPayoutModal = (pro: Professional) => {
+    const summary = commissionBalances[pro.id];
+    setPayoutModalPro(pro);
+    setSelectedItemKeys(summary ? summary.pendingItems.map((it) => it.key) : []);
+    setPayoutMethod('pix');
+    setPayoutReference('');
+    setPayoutNotes('');
+    setPayoutError(null);
+  };
+
+  const selectedPayoutTotal = React.useMemo(() => {
+    if (!payoutModalPro) return 0;
+    const summary = commissionBalances[payoutModalPro.id];
+    if (!summary) return 0;
+    const set = new Set(selectedItemKeys);
+    return fromCents(
+      summary.pendingItems
+        .filter((it) => set.has(it.key))
+        .reduce((acc, it) => acc + toCents(it.commissionAmount), 0)
+    );
+  }, [payoutModalPro, commissionBalances, selectedItemKeys]);
+
+  const handleConfirmPayout = async () => {
+    if (!payoutModalPro || payoutSubmitting) return;
+    if (selectedItemKeys.length === 0) {
+      setPayoutError('Selecione ao menos um atendimento pendente para liquidar.');
+      return;
+    }
+    setPayoutError(null);
+    setPayoutSubmitting(true);
+    try {
+      const res = await settleProfessionalCommissions({
+        professionalId: payoutModalPro.id,
+        itemKeys: selectedItemKeys,
+        paymentMethod: payoutMethod,
+        reference: payoutReference.trim() || undefined,
+        notes: payoutNotes.trim() || undefined,
+      });
+      if (!res.success) {
+        setPayoutError(res.error || 'Falha ao registrar repasse de comissão.');
+        return;
+      }
+      setPayoutSuccessMsg(
+        `Repasse de R$ ${(res.payout?.totalAmount || selectedPayoutTotal).toLocaleString('pt-BR', {
+          minimumFractionDigits: 2,
+        })} pago para ${payoutModalPro.name}.`
+      );
+      setPayoutModalPro(null);
+      setTimeout(() => setPayoutSuccessMsg(null), 5000);
+    } finally {
+      setPayoutSubmitting(false);
+    }
+  };
 
   const [showPassword, setShowPassword] = useState(false);
   const [formData, setFormData] = useState({
@@ -139,7 +238,7 @@ export const ProfessionalsManager: React.FC = () => {
       });
     } else {
       if (!currentBusiness) {
-        alert('Selecione um estabelecimento antes de cadastrar profissionais.');
+        setBannerError('Selecione um estabelecimento antes de cadastrar profissionais.');
         return;
       }
       addProfessional({
@@ -185,34 +284,146 @@ export const ProfessionalsManager: React.FC = () => {
       {/* Top Banner */}
       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 bg-white px-5 py-4 sm:px-6 sm:py-4.5 rounded-2xl border border-slate-200/80 shadow-xs">
         <div className="space-y-1">
-          <div className="flex items-center gap-2.5">
+          <div className="flex items-center gap-2.5 flex-wrap">
             <h2 className="text-sm sm:text-base font-semibold tracking-tight text-slate-900">
-              Equipe & Gestão de Profissionais
+              Equipe, Escalas &amp; Repasse de Comissões
             </h2>
             <span className="inline-flex items-center px-2 py-0.5 rounded-md text-[11px] font-medium bg-slate-100 text-slate-600 border border-slate-200/60 font-mono">
               {activeProfessionals.length} {activeProfessionals.length === 1 ? 'membro' : 'membros'}
             </span>
           </div>
           <p className="text-xs text-slate-500 font-normal">
-            Controle de escalas, comissionamento e permissões de acesso ao sistema
+            Pendentes a repassar:{' '}
+            <strong className="font-mono text-amber-700">
+              R$ {totalPendingAllPros.toLocaleString('pt-BR', { minimumFractionDigits: 2 })}
+            </strong>{' '}
+            · Já repassado:{' '}
+            <strong className="font-mono text-emerald-700">
+              R$ {totalPaidAllPros.toLocaleString('pt-BR', { minimumFractionDigits: 2 })}
+            </strong>
           </p>
         </div>
 
-        {currentRole !== 'profissional' && (
-          <button
-            onClick={openAddModal}
-            className="inline-flex items-center justify-center gap-2 px-3.5 py-2 bg-slate-900 hover:bg-slate-800 text-white rounded-xl text-xs font-medium shadow-xs transition-all active:scale-[0.98] cursor-pointer self-start sm:self-auto"
-          >
-            <Plus className="w-3.5 h-3.5 text-slate-300" />
-            <span>Cadastrar Profissional</span>
-          </button>
-        )}
+        <div className="flex flex-wrap items-center gap-2">
+          <div className="flex items-center p-1 bg-slate-100 rounded-xl text-xs font-semibold">
+            <button
+              onClick={() => setViewMode('equipe')}
+              className={`px-3 py-1.5 rounded-lg transition-colors cursor-pointer ${
+                viewMode === 'equipe'
+                  ? 'bg-white text-slate-900 shadow-2xs'
+                  : 'text-slate-600 hover:text-slate-900'
+              }`}
+            >
+              Equipe
+            </button>
+            <button
+              onClick={() => setViewMode('historico')}
+              className={`px-3 py-1.5 rounded-lg transition-colors cursor-pointer flex items-center gap-1.5 ${
+                viewMode === 'historico'
+                  ? 'bg-white text-slate-900 shadow-2xs'
+                  : 'text-slate-600 hover:text-slate-900'
+              }`}
+            >
+              <History className="w-3.5 h-3.5" />
+              <span>Repasses ({activeCommissionPayouts.length})</span>
+            </button>
+          </div>
+
+          {canManageTeam && (
+            <button
+              onClick={openAddModal}
+              className="inline-flex items-center justify-center gap-2 px-3.5 py-2 bg-slate-900 hover:bg-slate-800 text-white rounded-xl text-xs font-medium shadow-xs transition-all active:scale-[0.98] cursor-pointer"
+            >
+              <Plus className="w-3.5 h-3.5 text-slate-300" />
+              <span>Cadastrar Profissional</span>
+            </button>
+          )}
+        </div>
       </div>
 
+      {bannerError && (
+        <div className="p-3 bg-rose-50 border border-rose-200 rounded-xl text-xs text-rose-800 font-semibold flex items-center gap-2">
+          <AlertCircle className="w-4 h-4 text-rose-600 shrink-0" />
+          <span>{bannerError}</span>
+        </div>
+      )}
+
+      {payoutSuccessMsg && (
+        <div className="p-3 bg-emerald-50 border border-emerald-200 rounded-xl text-xs text-emerald-800 font-semibold flex items-center gap-2">
+          <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
+          <span>{payoutSuccessMsg}</span>
+        </div>
+      )}
+
+      {viewMode === 'historico' ? (
+        <div className="bg-white rounded-2xl border border-slate-200 shadow-2xs overflow-hidden">
+          <div className="px-5 py-4 border-b border-slate-100">
+            <h3 className="text-sm font-bold text-slate-900">
+              Histórico Auditável de Repasses Realizados
+            </h3>
+            <p className="text-xs text-slate-500">
+              Liquidações registradas por comanda fechada, evitando pagamentos em duplicidade
+            </p>
+          </div>
+          {activeCommissionPayouts.length === 0 ? (
+            <div className="p-12 text-center text-xs text-slate-500">
+              <Wallet className="w-9 h-9 text-slate-300 mx-auto mb-2" />
+              <p className="font-semibold text-slate-700">Nenhum repasse liquidado ainda</p>
+              <p className="mt-1">
+                Quando você baixar comissões pendentes na aba Equipe, o recibo aparecerá aqui.
+              </p>
+            </div>
+          ) : (
+            <div className="divide-y divide-slate-100">
+              {activeCommissionPayouts.map((pay) => (
+                <div
+                  key={pay.id}
+                  className="px-5 py-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs hover:bg-slate-50"
+                >
+                  <div className="space-y-0.5">
+                    <div className="flex items-center gap-2 flex-wrap">
+                      <span className="font-bold text-slate-900">{pay.professionalName}</span>
+                      <span className="px-2 py-0.5 rounded bg-emerald-50 text-emerald-700 border border-emerald-200 text-[10px] font-bold uppercase">
+                        {pay.paymentMethod}
+                      </span>
+                      <span className="text-[11px] text-slate-500 font-mono">
+                        {pay.itemsCount} {pay.itemsCount === 1 ? 'item' : 'itens'}
+                      </span>
+                    </div>
+                    <p className="text-[11px] text-slate-500">
+                      Pago em {formatDateBR(pay.paidAt)} ({pay.paidAt})
+                      {pay.paidByName ? ` · Por ${pay.paidByName}` : ''}
+                      {pay.reference ? ` · Ref.: ${pay.reference}` : ''}
+                    </p>
+                    {pay.notes && <p className="text-[11px] text-slate-400 italic">{pay.notes}</p>}
+                  </div>
+                  <div className="text-right shrink-0">
+                    <span className="text-sm font-extrabold font-mono tabular-nums text-emerald-700 block">
+                      R$ {pay.totalAmount.toLocaleString('pt-BR', { minimumFractionDigits: 2 })}
+                    </span>
+                    <span className="text-[10px] text-slate-400 font-mono">#{pay.id.replace('pay_', '')}</span>
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+      ) : (
+        <>
       {/* Roster Cards */}
       <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
         {activeProfessionals.map((pro) => {
           const roleBadge = getRoleBadge(pro.role);
+          const balance = commissionBalances[pro.id] || {
+            pendingAmount: 0,
+            paidAmount: 0,
+            totalEarned: 0,
+            forecastAmount: 0,
+            pendingCount: 0,
+            paidCount: 0,
+            pendingItems: [],
+            paidItems: [],
+          };
 
           return (
             <div
@@ -301,12 +512,39 @@ export const ProfessionalsManager: React.FC = () => {
                   </span>
                 </div>
 
-                <div className="flex items-center justify-between text-xs">
-                  <span className="text-slate-400">Ganhos no Mês:</span>
-                  <span className="font-extrabold text-emerald-700 font-mono tabular-nums text-sm">
-                    R$ {pro.totalEarningsMonth.toLocaleString('pt-BR', { minimumFractionDigits: 2 })}
-                  </span>
+                <div className="grid grid-cols-3 gap-1.5 bg-slate-50 p-2 rounded-lg border border-slate-100 text-[11px]">
+                  <div>
+                    <span className="text-slate-400 block text-[10px]">A Pagar</span>
+                    <span className="font-extrabold text-amber-700 font-mono tabular-nums">
+                      R$ {balance.pendingAmount.toFixed(2)}
+                    </span>
+                  </div>
+                  <div>
+                    <span className="text-slate-400 block text-[10px]">Já Pago</span>
+                    <span className="font-extrabold text-emerald-700 font-mono tabular-nums">
+                      R$ {balance.paidAmount.toFixed(2)}
+                    </span>
+                  </div>
+                  <div>
+                    <span className="text-slate-400 block text-[10px]">Previsto</span>
+                    <span className="font-bold text-slate-600 font-mono tabular-nums">
+                      R$ {balance.forecastAmount.toFixed(2)}
+                    </span>
+                  </div>
                 </div>
+
+                {canManageTeam && balance.pendingAmount > 0 && (
+                  <button
+                    onClick={() => openPayoutModal(pro)}
+                    className="w-full py-1.5 px-3 bg-emerald-600 hover:bg-emerald-700 text-white rounded-lg text-xs font-bold transition-colors cursor-pointer flex items-center justify-center gap-1.5 shadow-2xs"
+                  >
+                    <Wallet className="w-3.5 h-3.5" />
+                    <span>
+                      Pagar Comissões ({balance.pendingCount}{' '}
+                      {balance.pendingCount === 1 ? 'item' : 'itens'})
+                    </span>
+                  </button>
+                )}
 
                 {/* Switch view to this professional button */}
                 <button
@@ -386,6 +624,168 @@ export const ProfessionalsManager: React.FC = () => {
           <p className="text-xs text-slate-500 mt-1">
             Cadastre os membros da equipe para organizar escalas e agendas.
           </p>
+        </div>
+      )}
+        </>
+      )}
+
+      {/* Commission Payout Settlement Modal */}
+      {payoutModalPro && (
+        <div className="fixed inset-0 bg-slate-900/50 backdrop-blur-xs flex items-center justify-center p-4 z-50">
+          <div className="bg-white rounded-2xl shadow-2xl border border-slate-200 w-full max-w-lg max-h-[90vh] flex flex-col overflow-hidden animate-in fade-in zoom-in-95">
+            <div className="px-6 py-4 border-b border-slate-100 flex items-center justify-between">
+              <div>
+                <h3 className="text-sm font-bold text-slate-900">Liquidar Repasse de Comissões</h3>
+                <p className="text-xs text-slate-500">Profissional: {payoutModalPro.name}</p>
+              </div>
+              <button
+                onClick={() => setPayoutModalPro(null)}
+                className="p-1.5 text-slate-400 hover:text-slate-600 rounded-lg cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="p-6 space-y-4 overflow-y-auto flex-1 text-xs">
+              {payoutError && (
+                <div className="p-3 bg-rose-50 border border-rose-200 rounded-xl text-rose-800 font-semibold flex items-center gap-2">
+                  <AlertCircle className="w-4 h-4 text-rose-600 shrink-0" />
+                  <span>{payoutError}</span>
+                </div>
+              )}
+
+              <div>
+                <div className="flex items-center justify-between mb-2">
+                  <span className="font-semibold text-slate-700">Comandas Fechadas Pendentes:</span>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const allKeys =
+                        commissionBalances[payoutModalPro.id]?.pendingItems.map((i) => i.key) || [];
+                      setSelectedItemKeys(selectedItemKeys.length === allKeys.length ? [] : allKeys);
+                    }}
+                    className="text-indigo-600 font-semibold hover:underline cursor-pointer"
+                  >
+                    {selectedItemKeys.length ===
+                    (commissionBalances[payoutModalPro.id]?.pendingItems.length || 0)
+                      ? 'Desmarcar todos'
+                      : 'Selecionar todos'}
+                  </button>
+                </div>
+
+                <div className="border border-slate-200 rounded-xl divide-y divide-slate-100 max-h-52 overflow-y-auto">
+                  {(commissionBalances[payoutModalPro.id]?.pendingItems || []).map((entry) => {
+                    const checked = selectedItemKeys.includes(entry.key);
+                    return (
+                      <label
+                        key={entry.key}
+                        className="p-3 flex items-center justify-between gap-3 hover:bg-slate-50 cursor-pointer"
+                      >
+                        <div className="flex items-center gap-2.5 min-w-0">
+                          <input
+                            type="checkbox"
+                            checked={checked}
+                            onChange={(e) => {
+                              if (e.target.checked) {
+                                setSelectedItemKeys((prev) => [...prev, entry.key]);
+                              } else {
+                                setSelectedItemKeys((prev) => prev.filter((k) => k !== entry.key));
+                              }
+                            }}
+                            className="rounded border-slate-300 text-slate-900"
+                          />
+                          <div className="min-w-0">
+                            <p className="font-semibold text-slate-800 truncate">
+                              {entry.itemName} · {entry.clientName}
+                            </p>
+                            <p className="text-[11px] text-slate-500">
+                              {formatDateBR(entry.date)} · Base R$ {entry.netAmount.toFixed(2)} (
+                              {entry.commissionPercentage.toFixed(0)}%)
+                            </p>
+                          </div>
+                        </div>
+                        <span className="font-mono font-bold text-slate-900 shrink-0">
+                          R$ {entry.commissionAmount.toFixed(2)}
+                        </span>
+                      </label>
+                    );
+                  })}
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div>
+                  <label className="font-semibold text-slate-700 block mb-1">
+                    Forma de Pagamento:
+                  </label>
+                  <select
+                    value={payoutMethod}
+                    onChange={(e) => setPayoutMethod(e.target.value as PaymentMethodType)}
+                    className="w-full px-3 py-2 border border-slate-200 rounded-lg bg-white"
+                  >
+                    <option value="pix">PIX Transferência</option>
+                    <option value="dinheiro">Dinheiro (Caixa)</option>
+                    <option value="cartao_debito">Débito / TED</option>
+                    <option value="cartao_credito">Crédito / Outro</option>
+                  </select>
+                </div>
+                <div>
+                  <label className="font-semibold text-slate-700 block mb-1">
+                    Comprovante / Referência (opcional):
+                  </label>
+                  <input
+                    type="text"
+                    placeholder="Ex: ID PIX / Recibo #12"
+                    value={payoutReference}
+                    onChange={(e) => setPayoutReference(e.target.value)}
+                    className="w-full px-3 py-2 border border-slate-200 rounded-lg"
+                  />
+                </div>
+              </div>
+
+              <div>
+                <label className="font-semibold text-slate-700 block mb-1">
+                  Observações (opcional):
+                </label>
+                <input
+                  type="text"
+                  placeholder="Ex: Fechamento semanal da equipe"
+                  value={payoutNotes}
+                  onChange={(e) => setPayoutNotes(e.target.value)}
+                  className="w-full px-3 py-2 border border-slate-200 rounded-lg"
+                />
+              </div>
+
+              <div className="p-3.5 bg-emerald-50 border border-emerald-200 rounded-xl flex items-center justify-between">
+                <span className="font-semibold text-emerald-900">
+                  Total do Repasse ({selectedItemKeys.length}{' '}
+                  {selectedItemKeys.length === 1 ? 'item' : 'itens'}):
+                </span>
+                <span className="text-lg font-extrabold font-mono text-emerald-700">
+                  R$ {selectedPayoutTotal.toLocaleString('pt-BR', { minimumFractionDigits: 2 })}
+                </span>
+              </div>
+            </div>
+
+            <div className="px-6 py-4 border-t border-slate-100 bg-slate-50 flex items-center justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setPayoutModalPro(null)}
+                className="px-4 py-2 border border-slate-200 text-slate-600 hover:bg-slate-100 rounded-lg text-xs font-semibold cursor-pointer"
+              >
+                Cancelar
+              </button>
+              <button
+                type="button"
+                disabled={payoutSubmitting || selectedItemKeys.length === 0}
+                onClick={handleConfirmPayout}
+                className="px-4 py-2 bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 text-white rounded-lg text-xs font-bold cursor-pointer flex items-center gap-1.5"
+              >
+                <CheckCircle2 className="w-4 h-4" />
+                <span>{payoutSubmitting ? 'Registrando...' : 'Confirmar Repasse'}</span>
+              </button>
+            </div>
+          </div>
         </div>
       )}
 

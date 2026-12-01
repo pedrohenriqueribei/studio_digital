@@ -254,7 +254,11 @@ export function getRoleBasedDestination(
         return { path: '/app/gerente/relatorios', tabState: 'relatorios', allowed: true };
       }
       if (profile === 'professional') {
-        return { path: '/app/gerente/relatorios', tabState: 'relatorios', allowed: true };
+        return {
+          path: '/app/profissional/agenda',
+          allowed: false,
+          reason: 'Relatórios financeiros globais são restritos à gerência. Consulte seus ganhos no Portal do Profissional.',
+        };
       }
       if (profile === 'client') {
         return { path: '/app/cliente', allowed: false, reason: 'Relatórios são restritos à administração do studio.' };

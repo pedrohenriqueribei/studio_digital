@@ -4,14 +4,26 @@ import {
   setDoc,
   deleteDoc,
   getDocs,
-  onSnapshot,
+  deleteField,
+  query,
+  where,
 } from 'firebase/firestore';
+import { initializeApp, getApps } from 'firebase/app';
 import {
+  getAuth,
   createUserWithEmailAndPassword,
   signInWithEmailAndPassword,
+  signOut as fbSignOut,
   updateProfile,
 } from 'firebase/auth';
+import firebaseConfig from '../../firebase-applet-config.json';
 import { db, auth } from '../firebase';
+
+function getSecondaryAuth() {
+  const existing = getApps().find((a) => a.name === 'secondary-provisioning');
+  const secondaryApp = existing || initializeApp(firebaseConfig, 'secondary-provisioning');
+  return getAuth(secondaryApp);
+}
 import {
   Business,
   Professional,
@@ -23,7 +35,9 @@ import {
   Review,
   VirtualQueueItem,
   LoyaltyMilestoneNotification,
+  CommissionPayout,
 } from '../types';
+import { getTodayDateString } from '../utils/date';
 
 export enum OperationType {
   CREATE = 'create',
@@ -97,7 +111,7 @@ export async function syncBusinessToFirestore(business: Business): Promise<boole
       accentColor: business.accentColor || '#0f172a',
       avatarUrl: business.avatarUrl ?? null,
       status: business.status || 'ativo',
-      createdAt: business.createdAt || new Date().toISOString().split('T')[0],
+      createdAt: business.createdAt || getTodayDateString(),
       // Métricas operacionais explicitamente zeradas
       monthlyRevenue: typeof business.monthlyRevenue === 'number' ? business.monthlyRevenue : 0,
       monthlyRevenueGoal: typeof business.monthlyRevenueGoal === 'number' ? business.monthlyRevenueGoal : 0,
@@ -107,9 +121,11 @@ export async function syncBusinessToFirestore(business: Business): Promise<boole
       totalComandasCount: typeof business.totalComandasCount === 'number' ? business.totalComandasCount : 0,
       totalRevenueRealized: typeof business.totalRevenueRealized === 'number' ? business.totalRevenueRealized : 0,
       managerName: business.managerName ?? null,
-      managerEmail: business.managerEmail ?? null,
-      managerPassword: business.managerPassword ?? null,
-      ownerEmail: business.ownerEmail ?? null,
+      managerEmail: business.managerEmail ? business.managerEmail.trim().toLowerCase() : null,
+      managerPassword: deleteField(),
+      password: deleteField(),
+      ownerUid: business.ownerUid ?? auth.currentUser?.uid ?? undefined,
+      ownerEmail: business.ownerEmail ? business.ownerEmail.trim().toLowerCase() : null,
       ownerName: business.ownerName ?? null,
       isHeadquarters: business.isHeadquarters ?? false,
       unitCode: business.unitCode ?? null,
@@ -150,6 +166,10 @@ export async function syncProfessionalToFirestore(pro: Professional): Promise<bo
         delete cleanDoc[key];
       }
     });
+    cleanDoc.password = deleteField();
+    if (typeof cleanDoc.email === 'string') {
+      cleanDoc.email = cleanDoc.email.trim().toLowerCase();
+    }
     if (!cleanDoc.tenant_id && cleanDoc.businessId) {
       cleanDoc.tenant_id = cleanDoc.businessId;
     }
@@ -267,6 +287,11 @@ export async function syncClientToFirestore(client: Client): Promise<boolean> {
         delete cleanDoc[key];
       }
     });
+    cleanDoc.password = deleteField();
+    cleanDoc.confirmPassword = deleteField();
+    if (typeof cleanDoc.email === 'string') {
+      cleanDoc.email = cleanDoc.email.trim().toLowerCase();
+    }
     if (!cleanDoc.tenant_id && cleanDoc.businessId) {
       cleanDoc.tenant_id = cleanDoc.businessId;
     }
@@ -342,7 +367,7 @@ export async function deleteBusinessFromFirestore(businessId: string): Promise<b
     await deleteDoc(doc(db, 'businesses', businessId));
 
     // Remove sub-recursos pertencentes a este businessId
-    const collectionsToClean = ['professionals', 'services', 'appointments', 'clients', 'comandas', 'reviews', 'virtualQueue'];
+    const collectionsToClean = ['professionals', 'services', 'appointments', 'clients', 'comandas', 'commissionPayouts', 'reviews', 'virtualQueue', 'notifications'];
     for (const colName of collectionsToClean) {
       try {
         const snap = await getDocs(collection(db, colName));
@@ -370,7 +395,13 @@ export async function deleteBusinessFromFirestore(businessId: string): Promise<b
 export async function syncPlanToFirestore(plan: SaaSPlan): Promise<boolean> {
   const docPath = `saasPlans/${plan.id}`;
   try {
-    await setDoc(doc(db, 'saasPlans', plan.id), plan, { merge: true });
+    const cleanPlan: Record<string, any> = { ...plan };
+    Object.keys(cleanPlan).forEach((key) => {
+      if (cleanPlan[key] === undefined) {
+        delete cleanPlan[key];
+      }
+    });
+    await setDoc(doc(db, 'saasPlans', plan.id), cleanPlan, { merge: true });
     return true;
   } catch (err) {
     console.warn('Erro ao salvar plano no Firestore:', err);
@@ -379,23 +410,76 @@ export async function syncPlanToFirestore(plan: SaaSPlan): Promise<boolean> {
   }
 }
 
+export async function deleteSaasPlanFromFirestore(planId: string): Promise<boolean> {
+  const docPath = `saasPlans/${planId}`;
+  try {
+    await deleteDoc(doc(db, 'saasPlans', planId));
+    return true;
+  } catch (err) {
+    console.warn('Erro ao remover plano no Firestore:', err);
+    handleFirestoreError(err, OperationType.DELETE, docPath);
+    return false;
+  }
+}
+
+/**
+ * Sincroniza o perfil de acesso RBAC do usuário autenticado em /users/{uid}.
+ */
+export async function syncUserAccessProfileToFirestore(params: {
+  uid: string;
+  email?: string | null;
+  role: 'super_admin' | 'tenant_manager' | 'professional' | 'client';
+  tenant_id?: string | null;
+  professional_id?: string | null;
+  client_id?: string | null;
+}): Promise<boolean> {
+  try {
+    const payload: Record<string, any> = {
+      uid: params.uid,
+      email: params.email ? params.email.trim().toLowerCase() : null,
+      role: params.role,
+      tenant_id: params.tenant_id || '',
+      professional_id: params.professional_id || null,
+      client_id: params.client_id || null,
+      updatedAt: new Date().toISOString(),
+    };
+    await setDoc(doc(db, 'users', params.uid), payload, { merge: true });
+    return true;
+  } catch (err) {
+    console.warn('Aviso ao sincronizar perfil /users/{uid}:', err);
+    return false;
+  }
+}
+
 /**
  * Cria a conta de autenticação do usuário no Firebase Authentication.
+ * Quando keepCurrentSession=true, utiliza uma instância secundária de Auth para não derrubar a sessão atual (ex: SuperAdmin/Gerente).
  */
 export async function createTenantUserInFirebaseAuth(
   email: string,
-  pass: string
+  pass: string,
+  options?: { keepCurrentSession?: boolean }
 ): Promise<{ success: boolean; user?: any; error?: string; isExisting?: boolean }> {
   const cleanEmail = email.trim().toLowerCase();
   const cleanPass = pass.trim();
+  const targetAuth = options?.keepCurrentSession ? getSecondaryAuth() : auth;
+
   try {
-    const cred = await createUserWithEmailAndPassword(auth, cleanEmail, cleanPass);
-    return { success: true, user: cred.user };
+    const cred = await createUserWithEmailAndPassword(targetAuth, cleanEmail, cleanPass);
+    const createdUser = cred.user;
+    if (options?.keepCurrentSession) {
+      await fbSignOut(targetAuth).catch(() => {});
+    }
+    return { success: true, user: createdUser };
   } catch (err: any) {
     if (err?.code === 'auth/email-already-in-use') {
       try {
-        const cred = await signInWithEmailAndPassword(auth, cleanEmail, cleanPass);
-        return { success: true, user: cred.user, isExisting: true };
+        const cred = await signInWithEmailAndPassword(targetAuth, cleanEmail, cleanPass);
+        const existingUser = cred.user;
+        if (options?.keepCurrentSession) {
+          await fbSignOut(targetAuth).catch(() => {});
+        }
+        return { success: true, user: existingUser, isExisting: true };
       } catch (signInErr: any) {
         return { success: true, isExisting: true };
       }
@@ -538,6 +622,32 @@ export async function syncLoyaltyNotificationToFirestore(
     return true;
   } catch (err) {
     console.warn('Erro ao salvar notificação de fidelidade no Firestore:', err);
+    handleFirestoreError(err, OperationType.WRITE, docPath);
+    return false;
+  }
+}
+
+/**
+ * Salva um registro imutável de Repasse/Liquidação de Comissão no Firestore.
+ */
+export async function syncCommissionPayoutToFirestore(
+  payout: CommissionPayout
+): Promise<boolean> {
+  const docPath = `commissionPayouts/${payout.id}`;
+  try {
+    const cleanDoc: Record<string, any> = { ...payout };
+    Object.keys(cleanDoc).forEach((key) => {
+      if (cleanDoc[key] === undefined) {
+        delete cleanDoc[key];
+      }
+    });
+    if (!cleanDoc.tenant_id && cleanDoc.businessId) {
+      cleanDoc.tenant_id = cleanDoc.businessId;
+    }
+    await setDoc(doc(db, 'commissionPayouts', payout.id), cleanDoc);
+    return true;
+  } catch (err) {
+    console.warn('Erro ao salvar repasse de comissão no Firestore:', err);
     handleFirestoreError(err, OperationType.WRITE, docPath);
     return false;
   }
@@ -698,15 +808,13 @@ export async function purgeAllMockDataFromFirestore(): Promise<{
  * Zera todos os dados operacionais (clientes, agendamentos, comandas e serviços) de um tenant específico.
  */
 export async function resetTenantDataToZero(businessId: string): Promise<void> {
-  const collections = ['appointments', 'comandas', 'clients', 'reviews', 'virtualQueue', 'notifications'];
+  const collections = ['appointments', 'comandas', 'commissionPayouts', 'clients', 'reviews', 'virtualQueue', 'notifications'];
   for (const col of collections) {
     try {
-      const snap = await getDocs(collection(db, col));
+      const q = query(collection(db, col), where('businessId', '==', businessId));
+      const snap = await getDocs(q);
       for (const d of snap.docs) {
-        const data = d.data();
-        if (data.businessId === businessId || data.tenant_id === businessId) {
-          await deleteDoc(doc(db, col, d.id)).catch(console.warn);
-        }
+        await deleteDoc(doc(db, col, d.id)).catch(console.warn);
       }
     } catch (e) {
       console.warn(`Erro ao zerar ${col} do tenant ${businessId}:`, e);

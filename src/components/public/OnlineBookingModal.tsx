@@ -22,6 +22,7 @@ import {
 } from 'lucide-react';
 import { Professional, Service, Business, Appointment } from '../../types';
 import { getProfessionalScheduleForDate, checkAppointmentConflict } from '../../utils/availability';
+import { addDaysToDate, getTodayDateString, getWeekdayFromDateString } from '../../utils/date';
 import { maskPhone } from '../../utils/masks';
 
 interface OnlineBookingModalProps {
@@ -78,8 +79,8 @@ export const OnlineBookingModal: React.FC<OnlineBookingModalProps> = ({
   const [serviceSearchQuery, setServiceSearchQuery] = useState('');
   const [selectedCategory, setSelectedCategory] = useState<string>('all');
 
-  // Default to tomorrow or today if within work hours
-  const todayStr = useMemo(() => new Date().toISOString().split('T')[0], []);
+  // Default to today in America/Sao_Paulo
+  const todayStr = useMemo(() => getTodayDateString(), []);
   const [selectedDate, setSelectedDate] = useState<string>(todayStr);
   const [selectedTimeSlot, setSelectedTimeSlot] = useState<string>('');
 
@@ -156,15 +157,15 @@ export const OnlineBookingModal: React.FC<OnlineBookingModalProps> = ({
       isAvailable: boolean;
     }[] = [];
 
-    const now = new Date();
     const months = ['Jan', 'Fev', 'Mar', 'Abr', 'Mai', 'Jun', 'Jul', 'Ago', 'Set', 'Out', 'Nov', 'Dez'];
     const weekDays = ['Dom', 'Seg', 'Ter', 'Qua', 'Qui', 'Sex', 'Sáb'];
 
     for (let i = 0; i < 14; i++) {
-      const d = new Date();
-      d.setDate(now.getDate() + i);
-      const dayOfWeek = d.getDay();
-      const dateStr = d.toISOString().split('T')[0];
+      const dateStr = addDaysToDate(todayStr, i);
+      const dayOfWeek = getWeekdayFromDateString(dateStr);
+      const [, mStr, dStr] = dateStr.split('-');
+      const dayNumber = Number(dStr);
+      const monthIndex = Math.max(0, Number(mStr) - 1);
 
       // Computa disponibilidade real considerando períodos configurados e jornada base
       const schedule = getProfessionalScheduleForDate(professional, dateStr);
@@ -173,8 +174,8 @@ export const OnlineBookingModal: React.FC<OnlineBookingModalProps> = ({
         dateStr,
         dayOfWeek,
         dayName: weekDays[dayOfWeek],
-        dayNumber: d.getDate(),
-        monthName: months[d.getMonth()],
+        dayNumber,
+        monthName: months[monthIndex] || 'Jan',
         isAvailable: schedule.isAvailable,
       });
     }

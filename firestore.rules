@@ -1,15 +1,15 @@
 rules_version = '2';
 
 /**
- * REGRAS DE SEGURANÇA FIRESTORE - ISOLAMENTO MULTI-TENANT E RBAC
- * Plataforma: Studio Digital SaaS
+ * REGRAS DE SEGURANÇA FIRESTORE — STUDIO DIGITAL SAAS
  *
- * Configurado para:
- * 1. Default-Deny Catch-All para coleções não mapeadas.
- * 2. Onboarding / Auto-Cadastro de novos tenants e profissionais no banco de dados.
- * 3. Catálogo público para visualização de estabelecimentos, profissionais e serviços para agendamento online.
- * 4. Isolamento e controle de acesso para operações de atualização e exclusão vinculadas ao tenant_id / managerEmail.
- * 5. Supervisão global do Super Admin / CEO da plataforma.
+ * Arquitetura Zero-Trust Multi-Tenant & RBAC:
+ * 1. Default-Deny Catch-All para qualquer caminho não mapeado.
+ * 2. Super Admin protegido por Custom Claim ('super_admin') OU e-mail mestre verificado (email_verified == true).
+ * 3. Identidade Híbrida (Custom Claims + /users/{uid} verificado + e-mail verificado no documento do tenant).
+ * 4. Isolamento estrito de dados financeiros (/comandas, /commissionPayouts) e PII (/clients, /notifications).
+ * 5. Validação de schema (isValid*) + limites de tamanho (.size()) em todas as strings e arrays.
+ * 6. Proibição de persistência de senhas em texto puro e bloqueio de escalação de privilégios / auto-aprovação.
  */
 
 service cloud.firestore {
@@ -23,160 +23,1039 @@ service cloud.firestore {
     }
 
     // -------------------------------------------------------------
-    // 2. FUNÇÕES AUXILIARES DE AUTENTICAÇÃO E RBAC
+    // 2. FUNÇÕES AUXILIARES DE AUTENTICAÇÃO, RBAC E VALIDAÇÃO
     // -------------------------------------------------------------
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
     function isSignedIn() {
-      return request.auth != null;
+      return request.auth != null && request.auth.uid != null;
+    }
+
+    function hasVerifiedEmail() {
+      return isSignedIn() &&
+        request.auth.token.email is string &&
+        request.auth.token.email.size() > 0 &&
+        request.auth.token.email.size() <= 254 &&
+        request.auth.token.email_verified == true;
     }
 
     function isPlatformSuperAdmin() {
       return isSignedIn() && (
-        request.auth.token.role == 'super_admin' ||
-        request.auth.token.email == 'pedro.projetos0770@gmail.com'
+        ('role' in request.auth.token && request.auth.token.role == 'super_admin') ||
+        (hasVerifiedEmail() && request.auth.token.email == 'pedro.projetos0770@gmail.com')
       );
-    }
-
-    function userTenantId() {
-      return request.auth.token.tenant_id != null
-        ? request.auth.token.tenant_id
-        : (request.auth.token.businessId != null ? request.auth.token.businessId : null);
     }
 
     function userRole() {
-      return request.auth.token.role;
+      return (isSignedIn() &&
+        'role' in request.auth.token &&
+        request.auth.token.role is string &&
+        request.auth.token.role.size() <= 64)
+        ? request.auth.token.role
+        : '';
     }
 
-    function isManager() {
-      return isSignedIn() && (
-        userRole() == 'tenant_manager' ||
-        userRole() == 'gerente'
-      );
+    function userTenantId() {
+      return isSignedIn()
+        ? (('tenant_id' in request.auth.token &&
+            request.auth.token.tenant_id is string &&
+            request.auth.token.tenant_id.size() <= 128)
+            ? request.auth.token.tenant_id
+            : (('businessId' in request.auth.token &&
+                request.auth.token.businessId is string &&
+                request.auth.token.businessId.size() <= 128)
+                ? request.auth.token.businessId
+                : ''))
+        : '';
     }
 
-    function isProfessional() {
-      return isSignedIn() && (
-        userRole() == 'professional' ||
-        userRole() == 'profissional'
-      );
+    function userProfessionalId() {
+      return (isSignedIn() &&
+        'professional_id' in request.auth.token &&
+        request.auth.token.professional_id is string &&
+        request.auth.token.professional_id.size() <= 128)
+        ? request.auth.token.professional_id
+        : '';
     }
 
     function isValidId(id) {
-      return id is string && id.size() > 0 && id.size() <= 128;
+      return id is string &&
+        id.size() > 0 &&
+        id.size() <= 128 &&
+        id.matches('^[a-zA-Z0-9_\\-]+$');
     }
 
-    function matchesTenant(data) {
-      return isPlatformSuperAdmin() || (
-        userTenantId() != null && (
-          ('tenant_id' in data && data.tenant_id == userTenantId()) ||
-          ('businessId' in data && data.businessId == userTenantId())
-        )
+    function isStr(val, minLen, maxLen) {
+      return val is string && val.size() >= minLen && val.size() <= maxLen;
+    }
+
+    function optStr(data, field, maxLen) {
+      return !(field in data) ||
+        data[field] == null ||
+        (data[field] is string && data[field].size() <= maxLen);
+    }
+
+    function optNum(data, field, minVal) {
+      return !(field in data) ||
+        data[field] == null ||
+        (data[field] is number && data[field] >= minVal);
+    }
+
+    function optBool(data, field) {
+      return !(field in data) ||
+        data[field] == null ||
+        data[field] is bool;
+    }
+
+    // Perfil de vínculo /users/{uid} (constante por request.auth.uid -> seguro inclusive em list queries)
+    function hasUserProfile() {
+      return isSignedIn() &&
+        exists(/databases/$(database)/documents/users/$(request.auth.uid));
+    }
+
+    function userProfile() {
+      return get(/databases/$(database)/documents/users/$(request.auth.uid)).data;
+    }
+
+    function effectiveProfileRole() {
+      return userRole() != ''
+        ? userRole()
+        : (hasUserProfile() && 'role' in userProfile() && userProfile().role is string ? userProfile().role : '');
+    }
+
+    function effectiveProfileTenantId() {
+      return userTenantId() != ''
+        ? userTenantId()
+        : (hasUserProfile() && 'tenant_id' in userProfile() && userProfile().tenant_id is string ? userProfile().tenant_id : '');
+    }
+
+    function effectiveProfileProfessionalId() {
+      return userProfessionalId() != ''
+        ? userProfessionalId()
+        : (hasUserProfile() && 'professional_id' in userProfile() && userProfile().professional_id is string ? userProfile().professional_id : '');
+    }
+
+    function businessExists(bizId) {
+      return isValidId(bizId) &&
+        exists(/databases/$(database)/documents/businesses/$(bizId));
+    }
+
+    function businessDoc(bizId) {
+      return get(/databases/$(database)/documents/businesses/$(bizId)).data;
+    }
+
+    // Verificadores de Gerente / Dono do Tenant (para operações em documento único)
+    function isTenantManagerByClaim(bizId) {
+      return isSignedIn() &&
+        isValidId(bizId) &&
+        userRole() in ['tenant_manager', 'gerente', 'ceo'] &&
+        userTenantId() == bizId;
+    }
+
+    function isTenantManagerByBizDoc(bizId) {
+      return isSignedIn() &&
+        businessExists(bizId) && (
+          ('ownerUid' in businessDoc(bizId) && businessDoc(bizId).ownerUid == request.auth.uid) ||
+          (hasVerifiedEmail() && (
+            ('managerEmail' in businessDoc(bizId) && businessDoc(bizId).managerEmail == request.auth.token.email) ||
+            ('ownerEmail' in businessDoc(bizId) && businessDoc(bizId).ownerEmail == request.auth.token.email)
+          ))
+        );
+    }
+
+    function isTenantManager(bizId) {
+      return isPlatformSuperAdmin() ||
+        isTenantManagerByClaim(bizId) ||
+        isTenantManagerByBizDoc(bizId);
+    }
+
+    // Verificadores de Profissional do Tenant
+    function isTenantProfessionalByClaim(bizId) {
+      return isSignedIn() &&
+        isValidId(bizId) && (
+          (userRole() in ['professional', 'profissional'] && userTenantId() == bizId) ||
+          (hasUserProfile() &&
+            userProfile().role in ['professional', 'profissional'] &&
+            userProfile().tenant_id == bizId)
+        );
+    }
+
+    function isSpecificProfessional(proId, bizId) {
+      return isSignedIn() &&
+        isValidId(proId) &&
+        isValidId(bizId) && (
+          (effectiveProfileRole() in ['professional', 'profissional'] &&
+            effectiveProfileTenantId() == bizId &&
+            effectiveProfileProfessionalId() == proId) ||
+          (exists(/databases/$(database)/documents/professionals/$(proId)) &&
+            get(/databases/$(database)/documents/professionals/$(proId)).data.businessId == bizId && (
+              ('ownerUid' in get(/databases/$(database)/documents/professionals/$(proId)).data &&
+                get(/databases/$(database)/documents/professionals/$(proId)).data.ownerUid == request.auth.uid) ||
+              (hasVerifiedEmail() &&
+                'email' in get(/databases/$(database)/documents/professionals/$(proId)).data &&
+                get(/databases/$(database)/documents/professionals/$(proId)).data.email == request.auth.token.email)
+            ))
+        );
+    }
+
+    function isTenantStaff(bizId) {
+      return isTenantManager(bizId) || isTenantProfessionalByClaim(bizId);
+    }
+
+    // Verificadores seguros para LIST queries (não usam get() com resource.data)
+    function isManagerListingTenant(bizId) {
+      return isSignedIn() &&
+        isValidId(bizId) && (
+          (userRole() in ['tenant_manager', 'gerente', 'ceo'] && userTenantId() == bizId) ||
+          (hasUserProfile() &&
+            userProfile().role in ['tenant_manager', 'gerente', 'ceo'] &&
+            userProfile().tenant_id == bizId)
+        );
+    }
+
+    function isProfessionalListingTenant(bizId) {
+      return isSignedIn() &&
+        isValidId(bizId) && (
+          (userRole() in ['professional', 'profissional'] && userTenantId() == bizId) ||
+          (hasUserProfile() &&
+            userProfile().role in ['professional', 'profissional'] &&
+            userProfile().tenant_id == bizId)
+        );
+    }
+
+    function isStaffListingTenant(bizId) {
+      return isManagerListingTenant(bizId) || isProfessionalListingTenant(bizId);
+    }
+
+    // Verificadores de Cliente
+    function isClientSelfDoc(data) {
+      return isSignedIn() && (
+        ('ownerUid' in data && data.ownerUid == request.auth.uid) ||
+        (hasVerifiedEmail() && 'email' in data && data.email == request.auth.token.email)
+      );
+    }
+
+    function isClientOwnerOfAppointment(data) {
+      return isSignedIn() && (
+        ('clientUid' in data && data.clientUid == request.auth.uid) ||
+        (hasVerifiedEmail() && 'clientEmail' in data && data.clientEmail == request.auth.token.email)
+      );
+    }
+
+    function isClientNotificationOwner(data) {
+      return isSignedIn() && (
+        ('clientUid' in data && data.clientUid == request.auth.uid) ||
+        (hasVerifiedEmail() && 'clientEmail' in data && data.clientEmail == request.auth.token.email)
       );
     }
 
     // -------------------------------------------------------------
-    // 3. COLEÇÃO: ESTABELECIMENTOS / TENANTS (/businesses/{businessId})
+    // 3. BLUEPRINTS DE VALIDAÇÃO DE SCHEMA (isValid*)
     // -------------------------------------------------------------
-    match /businesses/{businessId} {
-      allow get, list: if true;
-      allow create, update, delete: if isValidId(businessId);
+    function isValidUserProfile(data, uid) {
+      return data.keys().hasAll(['uid', 'role', 'updatedAt']) &&
+        data.uid == uid &&
+        isValidId(data.uid) &&
+        data.role in ['super_admin', 'tenant_manager', 'professional', 'client'] &&
+        optStr(data, 'email', 254) &&
+        optStr(data, 'tenant_id', 128) &&
+        optStr(data, 'professional_id', 128) &&
+        optStr(data, 'client_id', 128) &&
+        isStr(data.updatedAt, 1, 64);
+    }
+
+    function isValidSaasPlan(data) {
+      return data.keys().hasAll(['id', 'name', 'priceMonthly', 'maxProfessionals', 'maxUnits']) &&
+        isValidId(data.id) &&
+        isStr(data.name, 1, 100) &&
+        data.priceMonthly is number && data.priceMonthly >= 0 &&
+        data.maxProfessionals is number && data.maxProfessionals >= 1 &&
+        data.maxUnits is number && data.maxUnits >= 1 &&
+        (!('features' in data) || (data.features is list && data.features.size() <= 30 && (data.features.size() == 0 || (data.features[0] is string && data.features[0].size() <= 200)))) &&
+        optBool(data, 'isPopular') &&
+        optStr(data, 'description', 1000) &&
+        optBool(data, 'active');
+    }
+
+    function isValidBusiness(data) {
+      return data.keys().hasAll(['id', 'name', 'type', 'tradeName', 'city', 'state', 'phone', 'planId', 'status', 'createdAt']) &&
+        isValidId(data.id) &&
+        (!('tenant_id' in data) || data.tenant_id == data.id) &&
+        optStr(data, 'ownerUid', 128) &&
+        isStr(data.name, 1, 160) &&
+        data.type in ['clinica_estetica', 'salao_beleza', 'barbearia'] &&
+        isStr(data.tradeName, 1, 160) &&
+        isStr(data.city, 1, 100) &&
+        isStr(data.state, 2, 32) &&
+        isStr(data.phone, 1, 40) &&
+        optStr(data, 'cnpj', 32) &&
+        isStr(data.planId, 1, 64) &&
+        optStr(data, 'accentColor', 32) &&
+        optStr(data, 'avatarUrl', 300000) &&
+        data.status in ['ativo', 'degustacao', 'suspenso'] &&
+        isStr(data.createdAt, 1, 64) &&
+        optNum(data, 'monthlyRevenue', 0) &&
+        optNum(data, 'monthlyRevenueGoal', 0) &&
+        optNum(data, 'totalAppointmentsCount', 0) &&
+        optNum(data, 'totalClientsCount', 0) &&
+        optNum(data, 'totalServicesCount', 0) &&
+        optNum(data, 'totalComandasCount', 0) &&
+        optNum(data, 'totalRevenueRealized', 0) &&
+        optStr(data, 'managerName', 160) &&
+        optStr(data, 'managerEmail', 254) &&
+        optStr(data, 'ownerEmail', 254) &&
+        optStr(data, 'ownerName', 160) &&
+        optStr(data, 'address', 240) &&
+        optStr(data, 'neighborhood', 120) &&
+        optStr(data, 'zipCode', 24) &&
+        optStr(data, 'unitCode', 32) &&
+        optStr(data, 'parentId', 128) &&
+        optBool(data, 'isHeadquarters');
+    }
+
+    function isValidProfessional(data) {
+      return data.keys().hasAll(['id', 'businessId', 'name', 'email', 'role', 'commissionPercentage', 'active']) &&
+        isValidId(data.id) &&
+        isValidId(data.businessId) &&
+        (!('tenant_id' in data) || data.tenant_id == data.businessId) &&
+        optStr(data, 'ownerUid', 128) &&
+        isStr(data.name, 1, 160) &&
+        isStr(data.email, 3, 254) &&
+        optStr(data, 'phone', 40) &&
+        data.role in ['superadmin', 'ceo', 'gerente', 'profissional', 'tenant_manager', 'professional'] &&
+        data.commissionPercentage is number && data.commissionPercentage >= 0 && data.commissionPercentage <= 100 &&
+        data.active is bool &&
+        optStr(data, 'avatar', 300000) &&
+        optStr(data, 'coverImage', 300000) &&
+        optStr(data, 'bio', 2000) &&
+        optStr(data, 'slug', 160) &&
+        optStr(data, 'instagram', 120) &&
+        (!('specialties' in data) || (data.specialties is list && data.specialties.size() <= 30 && (data.specialties.size() == 0 || (data.specialties[0] is string && data.specialties[0].size() <= 100)))) &&
+        (!('availabilityPeriods' in data) || (data.availabilityPeriods is list && data.availabilityPeriods.size() <= 50)) &&
+        (!('averageRating' in data) || data.averageRating == null || (data.averageRating is number && data.averageRating >= 0 && data.averageRating <= 5)) &&
+        optNum(data, 'totalReviews', 0) &&
+        optNum(data, 'totalEarningsMonth', 0) &&
+        optNum(data, 'appointmentsCountMonth', 0);
+    }
+
+    function isValidService(data) {
+      return data.keys().hasAll(['id', 'businessId', 'name', 'durationMinutes', 'price', 'commissionPercentage', 'active']) &&
+        isValidId(data.id) &&
+        isValidId(data.businessId) &&
+        (!('tenant_id' in data) || data.tenant_id == data.businessId) &&
+        isStr(data.name, 1, 160) &&
+        optStr(data, 'category', 100) &&
+        data.durationMinutes is number && data.durationMinutes > 0 && data.durationMinutes <= 1440 &&
+        data.price is number && data.price >= 0 &&
+        data.commissionPercentage is number && data.commissionPercentage >= 0 && data.commissionPercentage <= 100 &&
+        optStr(data, 'description', 2000) &&
+        data.active is bool &&
+        (!('allowedProfessionalIds' in data) || (data.allowedProfessionalIds is list && data.allowedProfessionalIds.size() <= 200 && (data.allowedProfessionalIds.size() == 0 || isValidId(data.allowedProfessionalIds[0]))));
+    }
+
+    function isValidAvailability(data) {
+      return data.keys().hasAll(['id', 'businessId', 'professionalId', 'startDate', 'endDate', 'daysOfWeek', 'shifts', 'active']) &&
+        isValidId(data.id) &&
+        isValidId(data.businessId) &&
+        isValidId(data.professionalId) &&
+        (!('tenant_id' in data) || data.tenant_id == data.businessId) &&
+        isStr(data.startDate, 8, 32) &&
+        isStr(data.endDate, 8, 32) &&
+        data.daysOfWeek is list && data.daysOfWeek.size() <= 7 &&
+        data.shifts is list && data.shifts.size() <= 12 &&
+        data.active is bool &&
+        optStr(data, 'title', 160) &&
+        optStr(data, 'notes', 500);
+    }
+
+    function isValidAppointment(data) {
+      return data.keys().hasAll(['id', 'businessId', 'clientId', 'clientName', 'professionalId', 'serviceId', 'date', 'startTime', 'endTime', 'status', 'price']) &&
+        isValidId(data.id) &&
+        isValidId(data.businessId) &&
+        (!('tenant_id' in data) || data.tenant_id == data.businessId) &&
+        isValidId(data.clientId) &&
+        optStr(data, 'clientUid', 128) &&
+        isStr(data.clientName, 1, 160) &&
+        optStr(data, 'clientPhone', 40) &&
+        optStr(data, 'clientEmail', 254) &&
+        isValidId(data.professionalId) &&
+        optStr(data, 'professionalName', 160) &&
+        isValidId(data.serviceId) &&
+        optStr(data, 'serviceName', 160) &&
+        isStr(data.date, 8, 32) &&
+        isStr(data.startTime, 4, 16) &&
+        isStr(data.endTime, 4, 16) &&
+        data.status in ['agendado', 'confirmado', 'em_atendimento', 'concluido', 'cancelado'] &&
+        data.price is number && data.price >= 0 &&
+        (!('paymentStatus' in data) || data.paymentStatus in ['pendente', 'pago']) &&
+        optNum(data, 'commissionPercentage', 0) &&
+        optStr(data, 'notes', 2000) &&
+        optStr(data, 'bookingGroupId', 128) &&
+        optStr(data, 'comandaId', 128) &&
+        optStr(data, 'reviewComment', 2000) &&
+        optStr(data, 'reviewedAt', 64) &&
+        (!('rating' in data) || data.rating == null || (data.rating is number && data.rating >= 1 && data.rating <= 5));
+    }
+
+    function isValidClient(data) {
+      return data.keys().hasAll(['id', 'businessId', 'name']) &&
+        isValidId(data.id) &&
+        isValidId(data.businessId) &&
+        (!('tenant_id' in data) || data.tenant_id == data.businessId) &&
+        optStr(data, 'ownerUid', 128) &&
+        isStr(data.name, 1, 160) &&
+        optStr(data, 'phone', 40) &&
+        optStr(data, 'email', 254) &&
+        optStr(data, 'photoURL', 300000) &&
+        optStr(data, 'birthDateFormatted', 16) &&
+        optStr(data, 'lastVisit', 64) &&
+        optStr(data, 'notes', 4000) &&
+        optStr(data, 'preferredProfessionalId', 128) &&
+        optStr(data, 'preferredProfessionalName', 160) &&
+        optStr(data, 'status', 40) &&
+        optStr(data, 'profileStatus', 40) &&
+        optStr(data, 'createdAt', 64) &&
+        optStr(data, 'updatedAt', 64) &&
+        optNum(data, 'totalVisits', 0) &&
+        optNum(data, 'totalSpent', 0) &&
+        optNum(data, 'loyaltyPoints', 0) &&
+        optNum(data, 'loyaltyTotalEarned', 0) &&
+        optNum(data, 'loyaltyRewardsRedeemed', 0) &&
+        optBool(data, 'emailVerified') &&
+        (!('tags' in data) || (data.tags is list && data.tags.size() <= 30 && (data.tags.size() == 0 || (data.tags[0] is string && data.tags[0].size() <= 64)))) &&
+        (!('importantNotes' in data) || (data.importantNotes is list && data.importantNotes.size() <= 100)) &&
+        (!('loyaltyHistory' in data) || (data.loyaltyHistory is list && data.loyaltyHistory.size() <= 500));
+    }
+
+    function isValidComanda(data) {
+      return data.keys().hasAll(['id', 'businessId', 'status', 'subtotal', 'discount', 'total', 'items']) &&
+        isValidId(data.id) &&
+        isValidId(data.businessId) &&
+        (!('tenant_id' in data) || data.tenant_id == data.businessId) &&
+        optStr(data, 'clientUid', 128) &&
+        optStr(data, 'clientName', 160) &&
+        optStr(data, 'clientPhone', 40) &&
+        optStr(data, 'professionalId', 128) &&
+        optStr(data, 'professionalName', 240) &&
+        optStr(data, 'appointmentId', 128) &&
+        optStr(data, 'bookingGroupId', 128) &&
+        optStr(data, 'createdAt', 64) &&
+        optStr(data, 'closedAt', 64) &&
+        optStr(data, 'closedByUserId', 128) &&
+        optStr(data, 'canceledAt', 64) &&
+        optStr(data, 'cancelReason', 500) &&
+        optStr(data, 'refundedAt', 64) &&
+        optStr(data, 'refundReason', 500) &&
+        optStr(data, 'refundedByUserId', 128) &&
+        data.status in ['aberta', 'fechada', 'cancelada', 'estornada'] &&
+        data.subtotal is number && data.subtotal >= 0 &&
+        data.discount is number && data.discount >= 0 && data.discount <= data.subtotal + 0.01 &&
+        data.total is number && data.total >= 0 &&
+        optNum(data, 'surcharge', 0) &&
+        optNum(data, 'cardFeeTotal', 0) &&
+        optNum(data, 'commissionTotal', 0) &&
+        (!('commissionPayoutStatus' in data) || data.commissionPayoutStatus in ['pendente', 'parcial', 'pago']) &&
+        (!('paymentMethod' in data) || data.paymentMethod in ['pix', 'cartao_credito', 'cartao_debito', 'dinheiro']) &&
+        data.items is list && data.items.size() <= 200 &&
+        (!('appointmentIds' in data) || (data.appointmentIds is list && data.appointmentIds.size() <= 50 && (data.appointmentIds.size() == 0 || isValidId(data.appointmentIds[0])))) &&
+        (!('professionalIds' in data) || (data.professionalIds is list && data.professionalIds.size() <= 50 && (data.professionalIds.size() == 0 || isValidId(data.professionalIds[0])))) &&
+        (!('payments' in data) || (data.payments is list && data.payments.size() <= 10));
+    }
+
+    function isValidCommissionPayout(data) {
+      return data.keys().hasAll([
+          'id',
+          'businessId',
+          'professionalId',
+          'totalAmount',
+          'itemsCount',
+          'itemKeys',
+          'comandaIds',
+          'paymentMethod',
+          'paidAt',
+          'status'
+        ]) &&
+        isValidId(data.id) &&
+        isValidId(data.businessId) &&
+        (!('tenant_id' in data) || data.tenant_id == data.businessId) &&
+        isValidId(data.professionalId) &&
+        optStr(data, 'professionalName', 160) &&
+        data.totalAmount is number && data.totalAmount > 0 &&
+        data.itemsCount is number && data.itemsCount > 0 &&
+        data.itemKeys is list && data.itemKeys.size() > 0 && data.itemKeys.size() <= 500 &&
+        data.itemKeys[0] is string && data.itemKeys[0].size() > 0 && data.itemKeys[0].size() <= 256 &&
+        data.comandaIds is list && data.comandaIds.size() > 0 && data.comandaIds.size() <= 200 &&
+        data.comandaIds[0] is string && isValidId(data.comandaIds[0]) &&
+        data.paymentMethod in ['pix', 'cartao_credito', 'cartao_debito', 'dinheiro'] &&
+        data.status == 'concluido' &&
+        isStr(data.paidAt, 1, 64) &&
+        optStr(data, 'reference', 200) &&
+        optStr(data, 'notes', 500) &&
+        optStr(data, 'paidByUserId', 128) &&
+        optStr(data, 'paidByName', 160) &&
+        optStr(data, 'createdAt', 64);
+    }
+
+    function isValidLoyaltyNotification(data) {
+      return data.keys().hasAll(['id', 'businessId', 'clientId', 'milestonePercent', 'channel', 'title', 'message', 'status', 'createdAt']) &&
+        isValidId(data.id) &&
+        isValidId(data.businessId) &&
+        (!('tenant_id' in data) || data.tenant_id == data.businessId) &&
+        isValidId(data.clientId) &&
+        optStr(data, 'clientUid', 128) &&
+        optStr(data, 'clientName', 160) &&
+        optStr(data, 'clientEmail', 254) &&
+        optStr(data, 'clientPhone', 40) &&
+        data.milestonePercent in [50, 90] &&
+        data.channel in ['both', 'push', 'email'] &&
+        isStr(data.title, 1, 200) &&
+        isStr(data.message, 1, 1000) &&
+        optStr(data, 'emailSubject', 200) &&
+        optStr(data, 'emailBody', 4000) &&
+        optStr(data, 'pushStatus', 32) &&
+        optStr(data, 'emailStatus', 32) &&
+        optStr(data, 'emailStatusDetail', 300) &&
+        optStr(data, 'rewardTitle', 160) &&
+        optStr(data, 'ctaAction', 32) &&
+        optBool(data, 'isManualOrTest') &&
+        data.status in ['enviado', 'lida'] &&
+        isStr(data.createdAt, 1, 64) &&
+        optStr(data, 'readAt', 64);
+    }
+
+    function isValidReview(data) {
+      return data.keys().hasAll(['id', 'businessId', 'appointmentId', 'clientId', 'professionalId', 'rating', 'createdAt']) &&
+        isValidId(data.id) &&
+        isValidId(data.businessId) &&
+        (!('tenant_id' in data) || data.tenant_id == data.businessId) &&
+        isValidId(data.appointmentId) &&
+        isValidId(data.clientId) &&
+        optStr(data, 'clientUid', 128) &&
+        optStr(data, 'clientName', 160) &&
+        optStr(data, 'clientAvatar', 300000) &&
+        isValidId(data.professionalId) &&
+        optStr(data, 'professionalName', 160) &&
+        optStr(data, 'serviceName', 160) &&
+        data.rating is number && data.rating >= 1 && data.rating <= 5 &&
+        optStr(data, 'comment', 2000) &&
+        isStr(data.createdAt, 1, 64);
+    }
+
+    function isValidVirtualQueueItem(data) {
+      return data.keys().hasAll(['id', 'businessId', 'ticketNumber', 'clientName', 'serviceId', 'serviceName', 'status', 'joinedAt']) &&
+        isValidId(data.id) &&
+        isValidId(data.businessId) &&
+        (!('tenant_id' in data) || data.tenant_id == data.businessId) &&
+        isStr(data.ticketNumber, 1, 32) &&
+        isStr(data.clientName, 1, 160) &&
+        optStr(data, 'clientId', 128) &&
+        optStr(data, 'clientPhone', 40) &&
+        isValidId(data.serviceId) &&
+        isStr(data.serviceName, 1, 160) &&
+        optNum(data, 'serviceDuration', 0) &&
+        optNum(data, 'servicePrice', 0) &&
+        optStr(data, 'professionalId', 128) &&
+        optStr(data, 'professionalName', 160) &&
+        optBool(data, 'anyProfessional') &&
+        optStr(data, 'assignedProfessionalId', 128) &&
+        optStr(data, 'assignedProfessionalName', 160) &&
+        data.status in ['aguardando', 'chamado', 'em_atendimento', 'concluido', 'desistiu', 'cancelado'] &&
+        optNum(data, 'estimatedWaitMinutes', 0) &&
+        optStr(data, 'priorityAlert', 64) &&
+        isStr(data.joinedAt, 1, 64) &&
+        optStr(data, 'calledAt', 64) &&
+        optStr(data, 'startedAt', 64) &&
+        optStr(data, 'completedAt', 64) &&
+        optStr(data, 'comandaId', 128) &&
+        optStr(data, 'notes', 1000);
     }
 
     // -------------------------------------------------------------
-    // 4. COLEÇÃO: HIERARQUIA MULTI-TENANT (/tenants/{tenantId})
+    // 4. PERFIS DE ACESSO RBAC (/users/{uid})
+    // -------------------------------------------------------------
+    match /users/{uid} {
+      allow get: if isSignedIn() && isValidId(uid) && (request.auth.uid == uid || isPlatformSuperAdmin());
+      allow list: if isPlatformSuperAdmin();
+      allow create, update: if isSignedIn() &&
+        isValidId(uid) &&
+        (request.auth.uid == uid || isPlatformSuperAdmin()) &&
+        isValidUserProfile(incoming(), uid) && (
+          isPlatformSuperAdmin() ||
+          (incoming().role == 'client' &&
+            (!('tenant_id' in incoming()) || incoming().tenant_id == '' || businessExists(incoming().tenant_id))) ||
+          (incoming().role == 'tenant_manager' &&
+            'tenant_id' in incoming() &&
+            businessExists(incoming().tenant_id) && (
+              ('ownerUid' in businessDoc(incoming().tenant_id) && businessDoc(incoming().tenant_id).ownerUid == request.auth.uid) ||
+              (hasVerifiedEmail() && (
+                ('managerEmail' in businessDoc(incoming().tenant_id) && businessDoc(incoming().tenant_id).managerEmail == request.auth.token.email) ||
+                ('ownerEmail' in businessDoc(incoming().tenant_id) && businessDoc(incoming().tenant_id).ownerEmail == request.auth.token.email)
+              ))
+            )) ||
+          (incoming().role == 'professional' &&
+            'tenant_id' in incoming() &&
+            'professional_id' in incoming() &&
+            isValidId(incoming().tenant_id) &&
+            isValidId(incoming().professional_id) &&
+            exists(/databases/$(database)/documents/professionals/$(incoming().professional_id)) &&
+            get(/databases/$(database)/documents/professionals/$(incoming().professional_id)).data.businessId == incoming().tenant_id && (
+              ('ownerUid' in get(/databases/$(database)/documents/professionals/$(incoming().professional_id)).data &&
+                get(/databases/$(database)/documents/professionals/$(incoming().professional_id)).data.ownerUid == request.auth.uid) ||
+              (hasVerifiedEmail() &&
+                get(/databases/$(database)/documents/professionals/$(incoming().professional_id)).data.email == request.auth.token.email)
+            ))
+        );
+      allow delete: if isPlatformSuperAdmin() && isValidId(uid);
+    }
+
+    // -------------------------------------------------------------
+    // 5. ESTABELECIMENTOS / TENANTS (/businesses/{businessId})
+    // -------------------------------------------------------------
+    match /businesses/{businessId} {
+      allow get, list: if true;
+      allow create: if isSignedIn() &&
+        isValidId(businessId) &&
+        incoming().id == businessId &&
+        !('managerPassword' in incoming()) &&
+        !('password' in incoming()) &&
+        isValidBusiness(incoming()) && (
+          isPlatformSuperAdmin() ||
+          (incoming().ownerUid == request.auth.uid && incoming().status in ['ativo', 'degustacao'])
+        );
+      allow update: if isSignedIn() &&
+        isValidId(businessId) &&
+        incoming().id == businessId &&
+        incoming().createdAt == existing().createdAt &&
+        !('managerPassword' in incoming()) &&
+        !('password' in incoming()) &&
+        isValidBusiness(incoming()) && (
+          isPlatformSuperAdmin() ||
+          (isTenantManager(businessId) &&
+            incoming().status == existing().status &&
+            incoming().planId == existing().planId)
+        );
+      allow delete: if isPlatformSuperAdmin() && isValidId(businessId);
+    }
+
+    // -------------------------------------------------------------
+    // 6. LEGADO / HIERARQUIA /tenants/{tenantId} (Bloqueado)
     // -------------------------------------------------------------
     match /tenants/{tenantId} {
-      allow get, list: if true;
-      allow create, update, delete: if isValidId(tenantId);
+      allow read: if isPlatformSuperAdmin();
+      allow write: if false;
 
       match /{subcollection}/{docId} {
-        allow read, write: if true;
+        allow read: if isPlatformSuperAdmin();
+        allow write: if false;
       }
     }
 
     // -------------------------------------------------------------
-    // 5. COLEÇÃO: PROFISSIONAIS (/professionals/{professionalId})
+    // 7. PROFISSIONAIS (/professionals/{professionalId})
     // -------------------------------------------------------------
     match /professionals/{professionalId} {
       allow get, list: if true;
-      allow create, update, delete: if isValidId(professionalId);
+      allow create: if isSignedIn() &&
+        isValidId(professionalId) &&
+        incoming().id == professionalId &&
+        !('password' in incoming()) &&
+        isValidProfessional(incoming()) &&
+        businessExists(incoming().businessId) &&
+        isTenantManager(incoming().businessId);
+      allow update: if isSignedIn() &&
+        isValidId(professionalId) &&
+        incoming().id == professionalId &&
+        incoming().businessId == existing().businessId &&
+        !('password' in incoming()) &&
+        isValidProfessional(incoming()) && (
+          isTenantManager(existing().businessId) ||
+          (isSpecificProfessional(professionalId, existing().businessId) &&
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'name',
+              'phone',
+              'avatar',
+              'coverImage',
+              'specialties',
+              'bio',
+              'instagram',
+              'slug',
+              'availabilityPeriods',
+              'availabilityConfig',
+              'workHours',
+              'ownerUid'
+            ])) ||
+          incoming().diff(existing()).affectedKeys().hasOnly(['averageRating', 'totalReviews'])
+        );
+      allow delete: if isSignedIn() &&
+        isValidId(professionalId) &&
+        isTenantManager(existing().businessId);
     }
 
     // -------------------------------------------------------------
-    // 6. COLEÇÃO: CATÁLOGO DE SERVIÇOS (/services/{serviceId})
+    // 8. CATÁLOGO DE SERVIÇOS (/services/{serviceId})
     // -------------------------------------------------------------
     match /services/{serviceId} {
       allow get, list: if true;
-      allow create, update, delete: if isValidId(serviceId);
+      allow create: if isSignedIn() &&
+        isValidId(serviceId) &&
+        incoming().id == serviceId &&
+        isValidService(incoming()) &&
+        businessExists(incoming().businessId) &&
+        isTenantManager(incoming().businessId);
+      allow update: if isSignedIn() &&
+        isValidId(serviceId) &&
+        incoming().id == serviceId &&
+        incoming().businessId == existing().businessId &&
+        isValidService(incoming()) &&
+        isTenantManager(existing().businessId);
+      allow delete: if isSignedIn() &&
+        isValidId(serviceId) &&
+        isTenantManager(existing().businessId);
     }
 
     // -------------------------------------------------------------
-    // 7. COLEÇÃO: AGENDAMENTOS (/appointments/{appointmentId})
-    // -------------------------------------------------------------
-    match /appointments/{appointmentId} {
-      allow get, list: if true;
-      allow create, update, delete: if isValidId(appointmentId);
-    }
-
-    // -------------------------------------------------------------
-    // 8. COLEÇÃO: CLIENTES DO CRM (/clients/{clientId})
-    // -------------------------------------------------------------
-    match /clients/{clientId} {
-      allow get, list: if true;
-      allow create, update, delete: if isValidId(clientId);
-    }
-
-    // -------------------------------------------------------------
-    // 9. COLEÇÃO: COMANDAS & POS (/comandas/{comandaId})
-    // -------------------------------------------------------------
-    match /comandas/{comandaId} {
-      allow get, list: if true;
-      allow create, update, delete: if isValidId(comandaId);
-    }
-
-    // -------------------------------------------------------------
-    // 10. COLEÇÃO: NOTIFICAÇÕES (/notifications/{notificationId})
-    // -------------------------------------------------------------
-    match /notifications/{notificationId} {
-      allow get, list: if true;
-      allow create, update, delete: if isValidId(notificationId);
-    }
-
-    // -------------------------------------------------------------
-    // 11. COLEÇÃO: DISPONIBILIDADE & ESCALAS (/availabilities/{availabilityId})
+    // 9. DISPONIBILIDADE & ESCALAS (/availabilities/{availabilityId})
     // -------------------------------------------------------------
     match /availabilities/{availabilityId} {
       allow get, list: if true;
-      allow create, update, delete: if isValidId(availabilityId);
+      allow create: if isSignedIn() &&
+        isValidId(availabilityId) &&
+        incoming().id == availabilityId &&
+        isValidAvailability(incoming()) &&
+        businessExists(incoming().businessId) && (
+          isTenantManager(incoming().businessId) ||
+          isSpecificProfessional(incoming().professionalId, incoming().businessId)
+        );
+      allow update: if isSignedIn() &&
+        isValidId(availabilityId) &&
+        incoming().id == availabilityId &&
+        incoming().businessId == existing().businessId &&
+        isValidAvailability(incoming()) && (
+          isTenantManager(existing().businessId) ||
+          isSpecificProfessional(existing().professionalId, existing().businessId)
+        );
+      allow delete: if isSignedIn() &&
+        isValidId(availabilityId) && (
+          isTenantManager(existing().businessId) ||
+          isSpecificProfessional(existing().professionalId, existing().businessId)
+        );
     }
 
     // -------------------------------------------------------------
-    // 11. COLEÇÃO: PLANOS SAAS (/saasPlans/{planId})
+    // 10. AGENDAMENTOS (/appointments/{appointmentId})
+    // -------------------------------------------------------------
+    match /appointments/{appointmentId} {
+      allow get, list: if true;
+      allow create: if isValidId(appointmentId) &&
+        incoming().id == appointmentId &&
+        isValidAppointment(incoming()) &&
+        businessExists(incoming().businessId) &&
+        exists(/databases/$(database)/documents/professionals/$(incoming().professionalId)) &&
+        exists(/databases/$(database)/documents/services/$(incoming().serviceId)) && (
+          isTenantStaff(incoming().businessId) ||
+          (incoming().status == 'agendado' &&
+            (!('paymentStatus' in incoming()) || incoming().paymentStatus == 'pendente') &&
+            (!('clientUid' in incoming()) || (isSignedIn() && incoming().clientUid == request.auth.uid)))
+        );
+      allow update: if isSignedIn() &&
+        isValidId(appointmentId) &&
+        incoming().id == appointmentId &&
+        incoming().businessId == existing().businessId &&
+        isValidAppointment(incoming()) && (
+          isTenantManager(existing().businessId) ||
+          (isTenantProfessionalByClaim(existing().businessId) &&
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'status',
+              'notes',
+              'date',
+              'startTime',
+              'endTime',
+              'professionalId',
+              'professionalName'
+            ])) ||
+          (isClientOwnerOfAppointment(existing()) && (
+            (existing().status in ['agendado', 'confirmado'] &&
+              incoming().status == 'cancelado' &&
+              incoming().diff(existing()).affectedKeys().hasOnly(['status', 'notes'])) ||
+            (existing().status == 'concluido' &&
+              incoming().diff(existing()).affectedKeys().hasOnly(['rating', 'reviewComment', 'reviewedAt']))
+          ))
+        );
+      allow delete: if isSignedIn() &&
+        isValidId(appointmentId) &&
+        isTenantManager(existing().businessId);
+    }
+
+    // -------------------------------------------------------------
+    // 11. CLIENTES DO CRM (/clients/{clientId}) — DADOS SENSÍVEIS / PII
+    // -------------------------------------------------------------
+    match /clients/{clientId} {
+      allow get: if isSignedIn() &&
+        isValidId(clientId) && (
+          isTenantStaff(existing().businessId) ||
+          isClientSelfDoc(existing())
+        );
+      allow list: if isSignedIn() && (
+        isPlatformSuperAdmin() ||
+        isStaffListingTenant(resource.data.businessId) ||
+        ('ownerUid' in resource.data && resource.data.ownerUid == request.auth.uid) ||
+        (hasVerifiedEmail() && 'email' in resource.data && resource.data.email == request.auth.token.email)
+      );
+      allow create: if isSignedIn() &&
+        isValidId(clientId) &&
+        incoming().id == clientId &&
+        !('password' in incoming()) &&
+        !('confirmPassword' in incoming()) &&
+        isValidClient(incoming()) &&
+        businessExists(incoming().businessId) && (
+          isTenantStaff(incoming().businessId) ||
+          ('ownerUid' in incoming() &&
+            incoming().ownerUid == request.auth.uid &&
+            (!('loyaltyPoints' in incoming()) || incoming().loyaltyPoints == 0) &&
+            (!('loyaltyTotalEarned' in incoming()) || incoming().loyaltyTotalEarned == 0) &&
+            (!('loyaltyRewardsRedeemed' in incoming()) || incoming().loyaltyRewardsRedeemed == 0) &&
+            (!('totalSpent' in incoming()) || incoming().totalSpent == 0))
+        );
+      allow update: if isSignedIn() &&
+        isValidId(clientId) &&
+        incoming().id == clientId &&
+        incoming().businessId == existing().businessId &&
+        !('password' in incoming()) &&
+        !('confirmPassword' in incoming()) &&
+        isValidClient(incoming()) && (
+          isTenantManager(existing().businessId) ||
+          (isTenantStaff(existing().businessId) &&
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'tenant_id',
+              'name',
+              'phone',
+              'email',
+              'notes',
+              'importantNotes',
+              'preferences',
+              'tags',
+              'birthDay',
+              'birthMonth',
+              'birthDateFormatted',
+              'preferredProfessionalId',
+              'preferredProfessionalName',
+              'totalVisits',
+              'lastVisit',
+              'status',
+              'profileStatus',
+              'updatedAt',
+              'loyaltyPoints',
+              'loyaltyTotalEarned',
+              'loyaltyRewardsRedeemed',
+              'loyaltyHistory',
+              'loyaltyNotifiedMilestones'
+            ])) ||
+          (isClientSelfDoc(existing()) &&
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'tenant_id',
+              'name',
+              'phone',
+              'photoURL',
+              'birthDay',
+              'birthMonth',
+              'birthDateFormatted',
+              'totalVisits',
+              'lastVisit',
+              'status',
+              'profileStatus',
+              'updatedAt',
+              'ownerUid'
+            ]))
+        );
+      allow delete: if isSignedIn() &&
+        isValidId(clientId) &&
+        isTenantManager(existing().businessId);
+    }
+
+    // -------------------------------------------------------------
+    // 12. COMANDAS & POS (/comandas/{comandaId}) — FINANCEIRO CRÍTICO
+    // -------------------------------------------------------------
+    match /comandas/{comandaId} {
+      allow get: if isSignedIn() &&
+        isValidId(comandaId) && (
+          isTenantStaff(existing().businessId) ||
+          ('clientUid' in existing() && existing().clientUid == request.auth.uid)
+        );
+      allow list: if isSignedIn() && (
+        isPlatformSuperAdmin() ||
+        isStaffListingTenant(resource.data.businessId)
+      );
+      allow create: if isSignedIn() &&
+        isValidId(comandaId) &&
+        incoming().id == comandaId &&
+        isValidComanda(incoming()) &&
+        businessExists(incoming().businessId) && (
+          isTenantManager(incoming().businessId) ||
+          (isTenantProfessionalByClaim(incoming().businessId) && incoming().status == 'aberta') ||
+          ('clientUid' in incoming() &&
+            incoming().clientUid == request.auth.uid &&
+            incoming().status == 'aberta' &&
+            incoming().discount == 0 &&
+            (!('surcharge' in incoming()) || incoming().surcharge == 0) &&
+            (!('payments' in incoming()) || incoming().payments.size() == 0))
+        );
+      allow update: if isSignedIn() &&
+        isValidId(comandaId) &&
+        incoming().id == comandaId &&
+        incoming().businessId == existing().businessId &&
+        isValidComanda(incoming()) && (
+          (existing().status == 'aberta' && incoming().status == 'aberta' && isTenantStaff(existing().businessId)) ||
+          (existing().status == 'aberta' && incoming().status == 'cancelada' && isTenantStaff(existing().businessId)) ||
+          (existing().status == 'aberta' && incoming().status == 'fechada' && isTenantManager(existing().businessId)) ||
+          (existing().status == 'cancelada' && incoming().status == 'aberta' && isTenantManager(existing().businessId)) ||
+          (existing().status == 'fechada' &&
+            incoming().status == 'estornada' &&
+            isTenantManager(existing().businessId) &&
+            incoming().total == existing().total &&
+            incoming().subtotal == existing().subtotal &&
+            incoming().discount == existing().discount) ||
+          (existing().status == 'fechada' &&
+            incoming().status == 'fechada' &&
+            isTenantManager(existing().businessId) &&
+            incoming().total == existing().total &&
+            incoming().subtotal == existing().subtotal &&
+            incoming().discount == existing().discount &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['items', 'commissionPayoutStatus', 'updatedAt', 'closedAt']))
+        );
+      allow delete: if isPlatformSuperAdmin() && isValidId(comandaId);
+    }
+
+    // -------------------------------------------------------------
+    // 13. REPASSES DE COMISSÕES (/commissionPayouts/{payoutId}) — RAZÃO IMUTÁVEL
+    // -------------------------------------------------------------
+    match /commissionPayouts/{payoutId} {
+      allow get: if isSignedIn() &&
+        isValidId(payoutId) && (
+          isTenantManager(existing().businessId) ||
+          isSpecificProfessional(existing().professionalId, existing().businessId)
+        );
+      allow list: if isSignedIn() && (
+        isPlatformSuperAdmin() ||
+        isManagerListingTenant(resource.data.businessId) ||
+        (isProfessionalListingTenant(resource.data.businessId) &&
+          effectiveProfileProfessionalId() != '' &&
+          resource.data.professionalId == effectiveProfileProfessionalId())
+      );
+      allow create: if isSignedIn() &&
+        isValidId(payoutId) &&
+        incoming().id == payoutId &&
+        isValidCommissionPayout(incoming()) &&
+        businessExists(incoming().businessId) &&
+        isTenantManager(incoming().businessId);
+      allow update: if false;
+      allow delete: if isPlatformSuperAdmin() && isValidId(payoutId);
+    }
+
+    // -------------------------------------------------------------
+    // 14. NOTIFICAÇÕES DE FIDELIDADE (/notifications/{notificationId})
+    // -------------------------------------------------------------
+    match /notifications/{notificationId} {
+      allow get: if isSignedIn() &&
+        isValidId(notificationId) && (
+          isTenantStaff(existing().businessId) ||
+          isClientNotificationOwner(existing())
+        );
+      allow list: if isSignedIn() && (
+        isPlatformSuperAdmin() ||
+        isStaffListingTenant(resource.data.businessId) ||
+        ('clientUid' in resource.data && resource.data.clientUid == request.auth.uid) ||
+        (hasVerifiedEmail() && 'clientEmail' in resource.data && resource.data.clientEmail == request.auth.token.email)
+      );
+      allow create: if isSignedIn() &&
+        isValidId(notificationId) &&
+        incoming().id == notificationId &&
+        isValidLoyaltyNotification(incoming()) &&
+        businessExists(incoming().businessId) &&
+        isTenantStaff(incoming().businessId);
+      allow update: if isSignedIn() &&
+        isValidId(notificationId) &&
+        incoming().id == notificationId &&
+        incoming().businessId == existing().businessId &&
+        isValidLoyaltyNotification(incoming()) && (
+          isTenantStaff(existing().businessId) ||
+          (isClientNotificationOwner(existing()) &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['status', 'readAt']))
+        );
+      allow delete: if isSignedIn() &&
+        isValidId(notificationId) &&
+        isTenantManager(existing().businessId);
+    }
+
+    // -------------------------------------------------------------
+    // 15. PLANOS SAAS (/saasPlans/{planId})
     // -------------------------------------------------------------
     match /saasPlans/{planId} {
-      allow read, write: if true;
+      allow get, list: if true;
+      allow create, update: if isPlatformSuperAdmin() &&
+        isValidId(planId) &&
+        incoming().id == planId &&
+        isValidSaasPlan(incoming());
+      allow delete: if isPlatformSuperAdmin() && isValidId(planId);
     }
 
     // -------------------------------------------------------------
-    // 12. COLEÇÃO: AVALIAÇÕES DE ATENDIMENTO (/reviews/{reviewId})
+    // 16. AVALIAÇÕES DE ATENDIMENTO (/reviews/{reviewId})
     // -------------------------------------------------------------
     match /reviews/{reviewId} {
       allow get, list: if true;
-      allow create, update, delete: if isValidId(reviewId);
+      allow create: if isSignedIn() &&
+        isValidId(reviewId) &&
+        incoming().id == reviewId &&
+        isValidReview(incoming()) &&
+        businessExists(incoming().businessId) &&
+        exists(/databases/$(database)/documents/appointments/$(incoming().appointmentId)) && (
+          isTenantManager(incoming().businessId) ||
+          ('clientUid' in incoming() && incoming().clientUid == request.auth.uid)
+        );
+      allow update: if isPlatformSuperAdmin() &&
+        isValidId(reviewId) &&
+        incoming().id == reviewId &&
+        incoming().businessId == existing().businessId &&
+        isValidReview(incoming());
+      allow delete: if isSignedIn() &&
+        isValidId(reviewId) &&
+        isTenantManager(existing().businessId);
     }
 
     // -------------------------------------------------------------
-    // 13. DOCUMENTO DE TESTE DE CONECTIVIDADE (/test/{docId})
+    // 17. DOCUMENTO DE TESTE DE CONECTIVIDADE (/test/{docId})
     // -------------------------------------------------------------
     match /test/{docId} {
-      allow read, write: if true;
+      allow get: if docId == 'connection';
+      allow list, create, update, delete: if false;
     }
 
     // -------------------------------------------------------------
-    // 14. COLEÇÃO: FILA VIRTUAL & ENCAIXES (/virtualQueue/{queueId})
+    // 18. FILA VIRTUAL & ENCAIXES (/virtualQueue/{queueId})
     // -------------------------------------------------------------
     match /virtualQueue/{queueId} {
       allow get, list: if true;
-      allow create, update, delete: if isValidId(queueId);
+      allow create: if isSignedIn() &&
+        isValidId(queueId) &&
+        incoming().id == queueId &&
+        isValidVirtualQueueItem(incoming()) &&
+        businessExists(incoming().businessId) &&
+        isTenantStaff(incoming().businessId);
+      allow update: if isSignedIn() &&
+        isValidId(queueId) &&
+        incoming().id == queueId &&
+        incoming().businessId == existing().businessId &&
+        isValidVirtualQueueItem(incoming()) &&
+        isTenantStaff(existing().businessId);
+      allow delete: if isSignedIn() &&
+        isValidId(queueId) &&
+        isTenantManager(existing().businessId);
     }
   }
 }

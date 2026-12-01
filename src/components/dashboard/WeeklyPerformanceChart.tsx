@@ -31,11 +31,19 @@ import {
   Cell,
 } from 'recharts';
 import { Appointment, Comanda, UserRole, Professional, Service } from '../../types';
-import { getTodayDateString } from '../../utils/date';
+import {
+  addDaysToDate,
+  getTodayDateString,
+  getWeekdayFromDateString,
+  toStudioDateString,
+} from '../../utils/date';
 import {
   comandaInvolvesProfessional,
   getComandaRevenueForProfessional,
+  isAppointmentCoveredByClosedComanda,
 } from '../../utils/commissions';
+import { getComandaCashDate } from '../../utils/financialMetrics';
+import { fromCents, toCents } from '../../utils/money';
 
 interface WeeklyPerformanceChartProps {
   appointments: Appointment[];
@@ -67,23 +75,19 @@ export const WeeklyPerformanceChart: React.FC<WeeklyPerformanceChartProps> = ({
   const [volumeSubView, setVolumeSubView] = useState<VolumeSubView>('total');
   const [weekOffset, setWeekOffset] = useState<number>(0); // 0 = current week, -1 = prev week, etc.
 
-  // Reference date: anchored to today with week offset navigation
-  const baseDate = useMemo(() => {
-    const d = new Date();
-    d.setHours(12, 0, 0, 0);
-    d.setDate(d.getDate() + weekOffset * 7);
-    return d;
-  }, [weekOffset]);
-
   const todayStr = getTodayDateString();
+
+  // Reference date: anchored to America/Sao_Paulo today with week offset navigation
+  const anchorDateStr = useMemo(
+    () => addDaysToDate(todayStr, weekOffset * 7),
+    [todayStr, weekOffset]
+  );
 
   // Calculate Monday - Sunday for the selected week
   const weekDays = useMemo(() => {
-    const currentDay = baseDate.getDay(); // 0 is Sunday, 1 is Monday...
+    const currentDay = getWeekdayFromDateString(anchorDateStr); // 0 is Sunday, 1 is Monday...
     const distanceToMonday = currentDay === 0 ? -6 : 1 - currentDay;
-    
-    const monday = new Date(baseDate);
-    monday.setDate(baseDate.getDate() + distanceToMonday);
+    const mondayStr = addDaysToDate(anchorDateStr, distanceToMonday);
 
     const days = [];
     const dayNames = ['Seg', 'Ter', 'Qua', 'Qui', 'Sex', 'Sáb', 'Dom'];
@@ -98,24 +102,20 @@ export const WeeklyPerformanceChart: React.FC<WeeklyPerformanceChartProps> = ({
     ];
 
     for (let i = 0; i < 7; i++) {
-      const d = new Date(monday);
-      d.setDate(monday.getDate() + i);
-      const year = d.getFullYear();
-      const month = String(d.getMonth() + 1).padStart(2, '0');
-      const day = String(d.getDate()).padStart(2, '0');
-      const dateStr = `${year}-${month}-${day}`;
+      const dateStr = addDaysToDate(mondayStr, i);
+      const [, monthStr, dayStr] = dateStr.split('-');
 
       days.push({
         name: dayNames[i],
         fullName: fullDayNames[i],
         dateStr,
-        dayNumber: d.getDate(),
-        monthNumber: d.getMonth() + 1,
+        dayNumber: Number(dayStr),
+        monthNumber: Number(monthStr),
         isToday: dateStr === todayStr,
       });
     }
     return days;
-  }, [baseDate, todayStr]);
+  }, [anchorDateStr, todayStr]);
 
   // Filter appointments for the target professional if role is professional
   const scopedAppointments = useMemo(() => {
@@ -136,10 +136,13 @@ export const WeeklyPerformanceChart: React.FC<WeeklyPerformanceChartProps> = ({
   // Aggregate daily metrics
   const chartData = useMemo(() => {
     const isProView = currentRole === 'profissional' && Boolean(currentProfessional);
+    const allClosedComandas = scopedComandas.filter((c) => c.status === 'fechada');
 
     return weekDays.map((day) => {
       // Appointments on this date
-      const dayApps = scopedAppointments.filter((a) => a.date === day.dateStr);
+      const dayApps = scopedAppointments.filter(
+        (a) => toStudioDateString(a.date) === day.dateStr
+      );
 
       const totalApps = dayApps.length;
       const concluidos = dayApps.filter((a) => a.status === 'concluido').length;
@@ -148,37 +151,44 @@ export const WeeklyPerformanceChart: React.FC<WeeklyPerformanceChartProps> = ({
       const pendentes = dayApps.filter((a) => a.status === 'agendado').length;
       const cancelados = dayApps.filter((a) => a.status === 'cancelado').length;
 
-      // Comandas closed on this date
-      const dayComandas = scopedComandas.filter((c) => {
-        if (c.status !== 'fechada') return false;
-        if (c.closedAt && c.closedAt.startsWith(day.dateStr)) return true;
-        if (c.createdAt && c.createdAt.startsWith(day.dateStr)) return true;
-        return false;
-      });
+      // Comandas closed on this cash date
+      const dayComandas = allClosedComandas.filter(
+        (c) => getComandaCashDate(c) === day.dateStr
+      );
 
-      const comandaRevenue = dayComandas.reduce((sum, c) => {
+      const comandaRevenueCents = dayComandas.reduce((sum, c) => {
         if (isProView && currentProfessional) {
           return (
             sum +
-            getComandaRevenueForProfessional(c, currentProfessional.id, services, professionals)
-              .revenue
+            toCents(
+              getComandaRevenueForProfessional(c, currentProfessional.id, services, professionals)
+                .revenue
+            )
           );
         }
-        return sum + (c.total || 0);
+        return sum + Math.max(0, toCents(c.total || 0));
       }, 0);
 
-      // Scheduled appointment revenue (non-cancelled)
-      const scheduledRevenue = dayApps
-        .filter((a) => a.status !== 'cancelado')
-        .reduce((sum, a) => sum + (a.price || 0), 0);
+      let uncoveredPaidCents = 0;
+      let uncoveredScheduledCents = 0;
+      dayApps.forEach((a) => {
+        if (a.status === 'cancelado') return;
+        if (isAppointmentCoveredByClosedComanda(a, allClosedComandas)) return;
+        const priceCents = Math.max(0, toCents(a.price || 0));
+        if (a.paymentStatus === 'pago') {
+          uncoveredPaidCents += priceCents;
+        } else {
+          uncoveredScheduledCents += priceCents;
+        }
+      });
 
-      // Consolidated Revenue: use closed comandas, or if no comanda registered yet, use scheduled revenue
-      const faturamento = comandaRevenue > 0 ? comandaRevenue : scheduledRevenue;
-      const faturamentoRealizado = comandaRevenue > 0
-        ? comandaRevenue
-        : dayApps.filter((a) => a.status === 'concluido' || a.paymentStatus === 'pago').reduce((sum, a) => sum + a.price, 0);
+      const realizedCents = comandaRevenueCents + uncoveredPaidCents;
+      const faturamentoRealizado = fromCents(realizedCents);
+      const faturamentoPrevisto = fromCents(uncoveredScheduledCents);
+      const faturamento = faturamentoRealizado;
 
-      const ticketMedio = totalApps > 0 ? faturamento / totalApps : 0;
+      const paidCount = dayComandas.length + dayApps.filter((a) => a.paymentStatus === 'pago' && !isAppointmentCoveredByClosedComanda(a, allClosedComandas)).length;
+      const ticketMedio = paidCount > 0 ? faturamentoRealizado / paidCount : 0;
 
       return {
         name: day.name,
@@ -194,7 +204,7 @@ export const WeeklyPerformanceChart: React.FC<WeeklyPerformanceChartProps> = ({
         cancelados,
         faturamento,
         faturamentoRealizado,
-        faturamentoPrevisto: scheduledRevenue,
+        faturamentoPrevisto,
         ticketMedio,
       };
     });
@@ -203,8 +213,12 @@ export const WeeklyPerformanceChart: React.FC<WeeklyPerformanceChartProps> = ({
   // Aggregate weekly KPIs
   const weeklySummary = useMemo(() => {
     const totalAppointments = chartData.reduce((acc, d) => acc + d.total, 0);
-    const totalRevenue = chartData.reduce((acc, d) => acc + d.faturamento, 0);
-    const totalRealizedRevenue = chartData.reduce((acc, d) => acc + d.faturamentoRealizado, 0);
+    const totalRevenueCents = chartData.reduce((acc, d) => acc + toCents(d.faturamento), 0);
+    const totalRealizedCents = chartData.reduce((acc, d) => acc + toCents(d.faturamentoRealizado), 0);
+    const totalForecastCents = chartData.reduce((acc, d) => acc + toCents(d.faturamentoPrevisto), 0);
+    const totalRevenue = fromCents(totalRevenueCents);
+    const totalRealizedRevenue = fromCents(totalRealizedCents);
+    const totalForecastRevenue = fromCents(totalForecastCents);
     const avgPerDay = (totalAppointments / 7).toFixed(1);
     const ticketMedioGeral = totalAppointments > 0 ? totalRevenue / totalAppointments : 0;
 
@@ -212,12 +226,13 @@ export const WeeklyPerformanceChart: React.FC<WeeklyPerformanceChartProps> = ({
     const peakVolumeDay = [...chartData].sort((a, b) => b.total - a.total)[0];
     const peakRevenueDay = [...chartData].sort((a, b) => b.faturamento - a.faturamento)[0];
 
-    const hasData = totalAppointments > 0 || totalRevenue > 0;
+    const hasData = totalAppointments > 0 || totalRevenue > 0 || totalForecastRevenue > 0;
 
     return {
       totalAppointments,
       totalRevenue,
       totalRealizedRevenue,
+      totalForecastRevenue,
       avgPerDay,
       ticketMedioGeral,
       peakVolumeDay,
@@ -371,9 +386,9 @@ export const WeeklyPerformanceChart: React.FC<WeeklyPerformanceChartProps> = ({
             </span>
           </div>
           <span className="text-[10px] text-slate-400 block mt-0.5 truncate">
-            {weeklySummary.totalRealizedRevenue > 0
-              ? `R$ ${weeklySummary.totalRealizedRevenue.toLocaleString('pt-BR', { minimumFractionDigits: 0 })} já faturado`
-              : 'Faturamento projetado da semana'}
+            {weeklySummary.totalForecastRevenue > 0
+              ? `Previsto na agenda: R$ ${weeklySummary.totalForecastRevenue.toLocaleString('pt-BR', { minimumFractionDigits: 2 })}`
+              : 'Receita efetivamente recebida'}
           </span>
         </div>
 

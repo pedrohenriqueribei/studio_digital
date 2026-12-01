@@ -47,8 +47,16 @@ import {
   Legend,
   Cell,
 } from 'recharts';
-import { Appointment, Comanda, Professional, Service, UserRole, Business } from '../../types';
-import { getTodayDateString } from '../../utils/date';
+import { Appointment, Comanda, PaymentMethodType, Professional, Service, UserRole, Business } from '../../types';
+import {
+  addDaysToDate,
+  enumerateDateRange,
+  formatDateBR,
+  getStudioDateParts,
+  getTodayDateString,
+  getWeekdayFromDateString,
+  toStudioDateString,
+} from '../../utils/date';
 import { formatCurrency } from '../../utils/availability';
 import {
   comandaInvolvesProfessional,
@@ -56,6 +64,8 @@ import {
   getComandaRevenueForProfessional,
   isAppointmentCoveredByClosedComanda,
 } from '../../utils/commissions';
+import { getComandaCashDate, getPaymentBreakdownFromComanda } from '../../utils/financialMetrics';
+import { calcPercentCents, fromCents, toCents } from '../../utils/money';
 
 interface ExecutiveReportsTabProps {
   appointments: Appointment[];
@@ -97,59 +107,57 @@ export const ExecutiveReportsTab: React.FC<ExecutiveReportsTabProps> = ({
   const [selectedProId, setSelectedProId] = useState<string>('all');
   const [selectedCategory, setSelectedCategory] = useState<string>('all');
   const [reportSection, setReportSection] = useState<ReportSection>('todos');
-  const [useSimulatedDataIfEmpty, setUseSimulatedDataIfEmpty] = useState<boolean>(false);
+  const [useSimulatedDataIfEmpty] = useState<boolean>(false);
 
-  // Calcula limites de data com base no período selecionado
+  const effectiveProId =
+    currentRole === 'profissional' && currentProfessional
+      ? currentProfessional.id
+      : selectedProId;
+
+  // Calcula limites de data em America/Sao_Paulo com base no período selecionado
   const { startDate, endDate, dateRangeLabel, dayCount } = useMemo(() => {
-    const end = new Date();
-    end.setHours(23, 59, 59, 999);
-    const start = new Date();
-    start.setHours(0, 0, 0, 0);
-
+    const today = getTodayDateString();
+    const parts = getStudioDateParts();
+    let start = today;
     let days = 30;
 
     switch (selectedPeriod) {
       case 'hoje':
+        start = today;
         days = 1;
         break;
       case '7d':
+        start = addDaysToDate(today, -6);
         days = 7;
-        start.setDate(end.getDate() - 6);
         break;
       case '30d':
+        start = addDaysToDate(today, -29);
         days = 30;
-        start.setDate(end.getDate() - 29);
         break;
-      case 'mes': {
-        start.setDate(1);
-        days = end.getDate();
+      case 'mes':
+        start = `${parts.year}-${parts.month}-01`;
+        days = Number(parts.day) || 1;
         break;
-      }
       case '90d':
+        start = addDaysToDate(today, -89);
         days = 90;
-        start.setDate(end.getDate() - 89);
         break;
       case 'ano': {
-        start.setMonth(0, 1);
-        const diffTime = Math.abs(end.getTime() - start.getTime());
-        days = Math.ceil(diffTime / (1000 * 60 * 60 * 24));
+        start = `${parts.year}-01-01`;
+        days = Math.max(1, enumerateDateRange(start, today).length);
         break;
       }
     }
 
-    const fmt = (d: Date) => d.toISOString().split('T')[0];
-    const fmtDisplay = (d: Date) =>
-      `${String(d.getDate()).padStart(2, '0')}/${String(d.getMonth() + 1).padStart(2, '0')}/${d.getFullYear()}`;
-
     return {
-      startDate: fmt(start),
-      endDate: fmt(end),
-      dateRangeLabel: `${fmtDisplay(start)} até ${fmtDisplay(end)}`,
+      startDate: start,
+      endDate: today,
+      dateRangeLabel: `${formatDateBR(start)} até ${formatDateBR(today)}`,
       dayCount: days,
     };
   }, [selectedPeriod]);
 
-  // Lista de categorias de serviços
+  // Lista de Categorias de Serviços
   const categoriesList = useMemo(() => {
     const set = new Set<string>();
     services.forEach((s) => {
@@ -161,8 +169,9 @@ export const ExecutiveReportsTab: React.FC<ExecutiveReportsTabProps> = ({
   // Agendamentos filtrados por período, profissional e categoria
   const periodAppointments = useMemo(() => {
     return appointments.filter((a) => {
-      if (a.date < startDate || a.date > endDate) return false;
-      if (selectedProId !== 'all' && a.professionalId !== selectedProId) return false;
+      const appDate = toStudioDateString(a.date);
+      if (!appDate || appDate < startDate || appDate > endDate) return false;
+      if (effectiveProId !== 'all' && a.professionalId !== effectiveProId) return false;
 
       if (selectedCategory !== 'all') {
         const srv = services.find((s) => s.id === a.serviceId);
@@ -171,36 +180,36 @@ export const ExecutiveReportsTab: React.FC<ExecutiveReportsTabProps> = ({
 
       return true;
     });
-  }, [appointments, startDate, endDate, selectedProId, selectedCategory, services]);
+  }, [appointments, startDate, endDate, effectiveProId, selectedCategory, services]);
 
   // Comandas filtradas por período e profissional (incluindo comandas unificadas multi-profissional)
   const periodComandas = useMemo(() => {
     return comandas.filter((c) => {
-      const dateStr = (c.closedAt || c.createdAt || '').slice(0, 10);
-      if (dateStr && (dateStr < startDate || dateStr > endDate)) return false;
-      if (selectedProId !== 'all' && !comandaInvolvesProfessional(c, selectedProId)) return false;
+      const dateStr = getComandaCashDate(c);
+      if (!dateStr || dateStr < startDate || dateStr > endDate) return false;
+      if (effectiveProId !== 'all' && !comandaInvolvesProfessional(c, effectiveProId)) return false;
       return true;
     });
-  }, [comandas, startDate, endDate, selectedProId]);
+  }, [comandas, startDate, endDate, effectiveProId]);
 
   const getScopedComandaAmount = React.useCallback(
     (cmd: Comanda) => {
-      if (selectedProId !== 'all') {
-        return getComandaRevenueForProfessional(cmd, selectedProId, services, professionals).revenue;
+      if (effectiveProId !== 'all') {
+        return getComandaRevenueForProfessional(cmd, effectiveProId, services, professionals).revenue;
       }
       return cmd.total || 0;
     },
-    [selectedProId, services, professionals]
+    [effectiveProId, services, professionals]
   );
 
   const getScopedComandaCommission = React.useCallback(
     (cmd: Comanda) => {
-      if (selectedProId !== 'all') {
-        return getComandaRevenueForProfessional(cmd, selectedProId, services, professionals).commission;
+      if (effectiveProId !== 'all') {
+        return getComandaRevenueForProfessional(cmd, effectiveProId, services, professionals).commission;
       }
       return getComandaProfessionalSplit(cmd, services, professionals).totalCommissions;
     },
-    [selectedProId, services, professionals]
+    [effectiveProId, services, professionals]
   );
 
   // Se não houver dados reais no período e useSimulatedDataIfEmpty for true, gera dados analíticos consistentes
@@ -220,17 +229,17 @@ export const ExecutiveReportsTab: React.FC<ExecutiveReportsTabProps> = ({
 
     // Gera curva de vendas diárias
     const timeline = [];
-    const now = new Date();
+    const todayStr = getTodayDateString();
     const count = Math.min(dayCount, 30);
 
     for (let i = count - 1; i >= 0; i--) {
-      const d = new Date(now);
-      d.setDate(d.getDate() - i);
-      const dateStr = d.toISOString().split('T')[0];
-      const dayName = ['Dom', 'Seg', 'Ter', 'Qua', 'Qui', 'Sex', 'Sáb'][d.getDay()];
+      const dateStr = addDaysToDate(todayStr, -i);
+      const weekday = getWeekdayFromDateString(dateStr);
+      const dayName = ['Dom', 'Seg', 'Ter', 'Qua', 'Qui', 'Sex', 'Sáb'][weekday];
+      const [, mStr, dStr] = dateStr.split('-');
 
       // Fator de final de semana
-      const isWeekend = d.getDay() === 5 || d.getDay() === 6;
+      const isWeekend = weekday === 5 || weekday === 6;
       const volume = isWeekend ? Math.floor(10 + Math.random() * 8) : Math.floor(4 + Math.random() * 6);
       const ticket = 85 + Math.floor(Math.random() * 45);
       const faturamento = volume * ticket;
@@ -238,7 +247,7 @@ export const ExecutiveReportsTab: React.FC<ExecutiveReportsTabProps> = ({
 
       timeline.push({
         date: dateStr,
-        label: `${dayName} ${d.getDate()}/${d.getMonth() + 1}`,
+        label: `${dayName} ${Number(dStr)}/${Number(mStr)}`,
         faturamento,
         faturamentoRealizado,
         volume,
@@ -295,42 +304,49 @@ export const ExecutiveReportsTab: React.FC<ExecutiveReportsTabProps> = ({
     }
 
     // Reais: comandas fechadas com rateio exato + agendamentos não cobertos por comanda fechada
+    const allClosedComandas = comandas.filter((c) => c.status === 'fechada');
     const closedComandas = periodComandas.filter((c) => c.status === 'fechada');
     const useComandaLedger = selectedCategory === 'all' && closedComandas.length > 0;
-    const comandaRevenue = useComandaLedger
-      ? closedComandas.reduce((acc, c) => acc + getScopedComandaAmount(c), 0)
+    const comandaRevenueCents = useComandaLedger
+      ? closedComandas.reduce((acc, c) => acc + Math.max(0, toCents(getScopedComandaAmount(c))), 0)
       : 0;
-    const comandaCommissions = useComandaLedger
-      ? closedComandas.reduce((acc, c) => acc + getScopedComandaCommission(c), 0)
+    const comandaCommissionsCents = useComandaLedger
+      ? closedComandas.reduce((acc, c) => acc + Math.max(0, toCents(getScopedComandaCommission(c))), 0)
       : 0;
 
     const nonCancelledAppointments = periodAppointments.filter((a) => a.status !== 'cancelado');
 
-    let uncoveredScheduledRevenue = 0;
-    let uncoveredRealizedRevenue = 0;
-    let uncoveredCommission = 0;
+    let uncoveredScheduledRevenueCents = 0;
+    let uncoveredRealizedRevenueCents = 0;
+    let uncoveredCommissionCents = 0;
 
     nonCancelledAppointments.forEach((a) => {
       const srv = services.find((s) => s.id === a.serviceId);
       const pro = professionals.find((p) => p.id === a.professionalId);
-      const commPct = srv?.commissionPercentage ?? pro?.commissionPercentage ?? 40;
-      const price = a.price || 0;
-      const isCovered = useComandaLedger && isAppointmentCoveredByClosedComanda(a, closedComandas);
+      const commPct =
+        typeof a.commissionPercentage === 'number'
+          ? a.commissionPercentage
+          : srv?.commissionPercentage ?? pro?.commissionPercentage ?? 40;
+      const priceCents = Math.max(0, toCents(a.price || 0));
+      const isCovered = isAppointmentCoveredByClosedComanda(a, allClosedComandas);
 
       if (!isCovered) {
-        uncoveredScheduledRevenue += price;
-        uncoveredCommission += (price * commPct) / 100;
-        if (a.status === 'concluido' || a.paymentStatus === 'pago') {
-          uncoveredRealizedRevenue += price;
+        if (a.paymentStatus === 'pago') {
+          uncoveredRealizedRevenueCents += priceCents;
+          uncoveredCommissionCents += calcPercentCents(priceCents, commPct);
+        } else {
+          uncoveredScheduledRevenueCents += priceCents;
         }
       }
     });
 
-    const totalRevenue = comandaRevenue + uncoveredScheduledRevenue;
-    const totalRealized = comandaRevenue + uncoveredRealizedRevenue;
+    const totalRealized = fromCents(comandaRevenueCents + uncoveredRealizedRevenueCents);
+    const totalRevenue = fromCents(
+      comandaRevenueCents + uncoveredRealizedRevenueCents + uncoveredScheduledRevenueCents
+    );
     const totalVolume = nonCancelledAppointments.length || periodComandas.length;
     const ticketMedio = totalVolume > 0 ? totalRevenue / totalVolume : 0;
-    const totalCommission = comandaCommissions + uncoveredCommission;
+    const totalCommission = fromCents(comandaCommissionsCents + uncoveredCommissionCents);
 
     return {
       totalRevenue,
@@ -342,6 +358,7 @@ export const ExecutiveReportsTab: React.FC<ExecutiveReportsTabProps> = ({
     };
   }, [
     simulatedData,
+    comandas,
     periodAppointments,
     periodComandas,
     selectedCategory,
@@ -355,51 +372,50 @@ export const ExecutiveReportsTab: React.FC<ExecutiveReportsTabProps> = ({
   const salesTimelineData = useMemo(() => {
     if (simulatedData) return simulatedData.timeline;
 
-    const map = new Map<string, { faturamento: number; faturamentoRealizado: number; volume: number }>();
+    const map = new Map<string, { faturamentoCents: number; faturamentoRealizadoCents: number; volume: number }>();
 
-    // Inicializa datas do período
-    const start = new Date(startDate + 'T00:00:00');
-    const end = new Date(endDate + 'T23:59:59');
-    const curr = new Date(start);
+    enumerateDateRange(startDate, endDate).forEach((dateStr) => {
+      map.set(dateStr, { faturamentoCents: 0, faturamentoRealizadoCents: 0, volume: 0 });
+    });
 
-    while (curr <= end) {
-      const dateStr = curr.toISOString().split('T')[0];
-      map.set(dateStr, { faturamento: 0, faturamentoRealizado: 0, volume: 0 });
-      curr.setDate(curr.getDate() + 1);
-    }
+    const allClosedComandas = comandas.filter((c) => c.status === 'fechada');
 
-    const closedPeriodComandas = periodComandas.filter((c) => c.status === 'fechada');
-
-    // Preenche com comandas (respeitando rateio se houver filtro de profissional)
+    // Preenche com comandas válidas (respeitando rateio se houver filtro de profissional)
     periodComandas.forEach((c) => {
-      if (c.status === 'cancelada') return;
-      const d = (c.closedAt || c.createdAt || '').slice(0, 10);
+      if (c.status === 'cancelada' || c.status === 'estornada') return;
+      const d = getComandaCashDate(c);
       if (d && map.has(d)) {
         const item = map.get(d)!;
-        const val = getScopedComandaAmount(c);
-        item.faturamento += val;
+        const valCents = Math.max(0, toCents(getScopedComandaAmount(c)));
+        item.faturamentoCents += valCents;
         if (c.status === 'fechada') {
-          item.faturamentoRealizado += val;
+          item.faturamentoRealizadoCents += valCents;
         }
         item.volume += 1;
       }
     });
 
-    // Complementa com agendamentos ainda sem comanda associada
+    // Complementa com agendamentos ainda sem comanda fechada/associada
     periodAppointments.forEach((a) => {
+      const appDate = toStudioDateString(a.date);
       if (
-        a.date &&
-        map.has(a.date) &&
+        appDate &&
+        map.has(appDate) &&
         a.status !== 'cancelado' &&
-        (periodComandas.length === 0 || !isAppointmentCoveredByClosedComanda(a, closedPeriodComandas))
+        !isAppointmentCoveredByClosedComanda(a, allClosedComandas)
       ) {
-        if (periodComandas.length > 0 && a.comandaId && periodComandas.some((c) => c.id === a.comandaId)) {
+        if (
+          periodComandas.length > 0 &&
+          a.comandaId &&
+          periodComandas.some((c) => c.id === a.comandaId && c.status !== 'cancelada' && c.status !== 'estornada')
+        ) {
           return;
         }
-        const item = map.get(a.date)!;
-        item.faturamento += a.price || 0;
-        if (a.status === 'concluido' || a.paymentStatus === 'pago') {
-          item.faturamentoRealizado += a.price || 0;
+        const item = map.get(appDate)!;
+        const priceCents = Math.max(0, toCents(a.price || 0));
+        item.faturamentoCents += priceCents;
+        if (a.paymentStatus === 'pago') {
+          item.faturamentoRealizadoCents += priceCents;
         }
         item.volume += 1;
       }
@@ -407,22 +423,24 @@ export const ExecutiveReportsTab: React.FC<ExecutiveReportsTabProps> = ({
 
     const dayNames = ['Dom', 'Seg', 'Ter', 'Qua', 'Qui', 'Sex', 'Sáb'];
     return Array.from(map.entries()).map(([date, val]) => {
-      const dObj = new Date(date + 'T00:00:00');
-      const dayName = dayNames[dObj.getDay()] || '';
+      const weekday = getWeekdayFromDateString(date);
+      const dayName = dayNames[weekday] || '';
+      const [, mStr, dStr] = date.split('-');
+      const faturamento = fromCents(val.faturamentoCents);
       return {
         date,
-        label: `${dayName} ${dObj.getDate()}/${dObj.getMonth() + 1}`,
-        faturamento: val.faturamento,
-        faturamentoRealizado: val.faturamentoRealizado,
+        label: `${dayName} ${Number(dStr)}/${Number(mStr)}`,
+        faturamento,
+        faturamentoRealizado: fromCents(val.faturamentoRealizadoCents),
         volume: val.volume,
-        ticketMedio: val.volume > 0 ? Math.round(val.faturamento / val.volume) : 0,
+        ticketMedio: val.volume > 0 ? Math.round(faturamento / val.volume) : 0,
       };
     });
-  }, [simulatedData, startDate, endDate, periodComandas, periodAppointments, getScopedComandaAmount]);
+  }, [simulatedData, startDate, endDate, comandas, periodComandas, periodAppointments, getScopedComandaAmount]);
 
-  // Vendas por Método de Pagamento
+  // Vendas por Método de Pagamento (suporta pagamentos divididos sem fallback fictício)
   const paymentMethodsData = useMemo(() => {
-    const counts: Record<string, number> = {
+    const countsCents: Record<PaymentMethodType, number> = {
       pix: 0,
       cartao_credito: 0,
       cartao_debito: 0,
@@ -430,58 +448,72 @@ export const ExecutiveReportsTab: React.FC<ExecutiveReportsTabProps> = ({
     };
 
     periodComandas.forEach((c) => {
-      if (c.status === 'fechada' && c.paymentMethod) {
-        counts[c.paymentMethod] = (counts[c.paymentMethod] || 0) + getScopedComandaAmount(c);
-      }
+      if (c.status !== 'fechada') return;
+      const scopedCents =
+        effectiveProId !== 'all' ? toCents(getScopedComandaAmount(c)) : undefined;
+      const parts = getPaymentBreakdownFromComanda(c, scopedCents);
+      (Object.keys(parts) as PaymentMethodType[]).forEach((m) => {
+        countsCents[m] += parts[m];
+      });
     });
 
-    const hasComandaPayments = Object.values(counts).some((v) => v > 0);
-    if (!hasComandaPayments) {
-      // Distribuição padrão de mercado de beleza/estética
-      return [
-        { name: 'PIX Instantâneo', value: 45, amount: salesMetrics.totalRevenue * 0.45, color: '#10b981' },
-        { name: 'Cartão de Crédito', value: 35, amount: salesMetrics.totalRevenue * 0.35, color: '#3b82f6' },
-        { name: 'Cartão de Débito', value: 15, amount: salesMetrics.totalRevenue * 0.15, color: '#8b5cf6' },
-        { name: 'Dinheiro', value: 5, amount: salesMetrics.totalRevenue * 0.05, color: '#f59e0b' },
-      ];
+    const totalCents = Object.values(countsCents).reduce((a, b) => a + b, 0);
+    if (totalCents <= 0) {
+      return [];
     }
 
-    const total = Object.values(counts).reduce((a, b) => a + b, 0) || 1;
     return [
-      { name: 'PIX Instantâneo', value: Math.round((counts.pix / total) * 100), amount: counts.pix, color: '#10b981' },
-      { name: 'Cartão de Crédito', value: Math.round((counts.cartao_credito / total) * 100), amount: counts.cartao_credito, color: '#3b82f6' },
-      { name: 'Cartão de Débito', value: Math.round((counts.cartao_debito / total) * 100), amount: counts.cartao_debito, color: '#8b5cf6' },
-      { name: 'Dinheiro', value: Math.round((counts.dinheiro / total) * 100), amount: counts.dinheiro, color: '#f59e0b' },
-    ].filter((item) => item.amount > 0 || item.value > 0);
-  }, [periodComandas, salesMetrics.totalRevenue, getScopedComandaAmount]);
+      {
+        name: 'PIX Instantâneo',
+        value: Math.round((countsCents.pix / totalCents) * 100),
+        amount: fromCents(countsCents.pix),
+        color: '#10b981',
+      },
+      {
+        name: 'Cartão de Crédito',
+        value: Math.round((countsCents.cartao_credito / totalCents) * 100),
+        amount: fromCents(countsCents.cartao_credito),
+        color: '#3b82f6',
+      },
+      {
+        name: 'Cartão de Débito',
+        value: Math.round((countsCents.cartao_debito / totalCents) * 100),
+        amount: fromCents(countsCents.cartao_debito),
+        color: '#8b5cf6',
+      },
+      {
+        name: 'Dinheiro',
+        value: Math.round((countsCents.dinheiro / totalCents) * 100),
+        amount: fromCents(countsCents.dinheiro),
+        color: '#f59e0b',
+      },
+    ].filter((item) => item.amount > 0);
+  }, [periodComandas, effectiveProId, getScopedComandaAmount]);
 
-  // Vendas por Categoria de Serviço
+  // Vendas por Categoria de Serviço (apenas dados reais, sem fallback fictício)
   const categorySalesData = useMemo(() => {
-    const map = new Map<string, { category: string; revenue: number; count: number }>();
+    const map = new Map<string, { category: string; revenueCents: number; count: number }>();
 
     periodAppointments.forEach((a) => {
       if (a.status === 'cancelado') return;
       const srv = services.find((s) => s.id === a.serviceId);
       const cat = srv?.category || 'Geral';
       if (!map.has(cat)) {
-        map.set(cat, { category: cat, revenue: 0, count: 0 });
+        map.set(cat, { category: cat, revenueCents: 0, count: 0 });
       }
       const item = map.get(cat)!;
-      item.revenue += a.price || 0;
+      item.revenueCents += Math.max(0, toCents(a.price || 0));
       item.count += 1;
     });
 
-    if (map.size === 0) {
-      return [
-        { category: 'Cabelo', revenue: salesMetrics.totalRevenue * 0.42, count: 28 },
-        { category: 'Barbearia', revenue: salesMetrics.totalRevenue * 0.28, count: 22 },
-        { category: 'Estética Facial', revenue: salesMetrics.totalRevenue * 0.18, count: 12 },
-        { category: 'Unhas / Manicure', revenue: salesMetrics.totalRevenue * 0.12, count: 16 },
-      ];
-    }
-
-    return Array.from(map.values()).sort((a, b) => b.revenue - a.revenue);
-  }, [periodAppointments, services, salesMetrics.totalRevenue]);
+    return Array.from(map.values())
+      .map((item) => ({
+        category: item.category,
+        revenue: fromCents(item.revenueCents),
+        count: item.count,
+      }))
+      .sort((a, b) => b.revenue - a.revenue);
+  }, [periodAppointments, services]);
 
   // =========================================================================
   // 2. DADOS DE OCUPAÇÃO & PRODUTIVIDADE DOS PROFISSIONAIS
@@ -529,30 +561,36 @@ export const ExecutiveReportsTab: React.FC<ExecutiveReportsTabProps> = ({
         ? Math.min(100, Math.round((hoursBooked / totalHoursAvailable) * 100))
         : 0;
 
-      let revenue = 0;
-      let commission = 0;
+      let revenueCents = 0;
+      let commissionCents = 0;
 
       if (useComandaLedger) {
         closedPeriodComandas.forEach((cmd) => {
           const share = getComandaRevenueForProfessional(cmd, pro.id, services, professionals);
           if (share.hasParticipation) {
-            revenue += share.revenue;
-            commission += share.commission;
+            revenueCents += toCents(share.revenue);
+            commissionCents += toCents(share.commission);
           }
         });
       }
 
       proApps.forEach((a) => {
-        if (useComandaLedger && isAppointmentCoveredByClosedComanda(a, closedPeriodComandas)) {
+        if (isAppointmentCoveredByClosedComanda(a, closedPeriodComandas)) {
           return;
         }
         const srv = services.find((s) => s.id === a.serviceId);
-        const pct = srv?.commissionPercentage ?? pro.commissionPercentage ?? 40;
-        const price = a.price || 0;
-        revenue += price;
-        commission += (price * pct) / 100;
+        const pct =
+          typeof a.commissionPercentage === 'number'
+            ? a.commissionPercentage
+            : srv?.commissionPercentage ?? pro.commissionPercentage ?? 40;
+        const priceCents = Math.max(0, toCents(a.price || 0));
+        if (a.paymentStatus === 'pago') {
+          revenueCents += priceCents;
+          commissionCents += calcPercentCents(priceCents, pct);
+        }
       });
 
+      const revenue = fromCents(revenueCents);
       return {
         id: pro.id,
         name: pro.name,
@@ -563,7 +601,7 @@ export const ExecutiveReportsTab: React.FC<ExecutiveReportsTabProps> = ({
         hoursBooked,
         clientsServed: proApps.length,
         revenue,
-        commission: Math.round(commission),
+        commission: fromCents(commissionCents),
         ticketMedio: proApps.length > 0 ? Math.round(revenue / proApps.length) : 0,
       };
     });
@@ -617,7 +655,7 @@ export const ExecutiveReportsTab: React.FC<ExecutiveReportsTabProps> = ({
 
     periodAppointments.forEach((a) => {
       if (a.status === 'cancelado' || !a.date) return;
-      const d = new Date(a.date + 'T00:00:00').getDay();
+      const d = getWeekdayFromDateString(a.date);
       const item = days.find((x) => x.key === d);
       if (item) item.count += 1;
     });
@@ -729,11 +767,11 @@ export const ExecutiveReportsTab: React.FC<ExecutiveReportsTabProps> = ({
 
           {/* Professional & Category Dropdowns */}
           <div className="flex items-center gap-2 flex-wrap">
-            {professionals.length > 0 && (
+            {professionals.length > 0 && currentRole !== 'profissional' && (
               <div className="flex items-center gap-1.5">
                 <Users className="w-3.5 h-3.5 text-slate-400" />
                 <select
-                  value={selectedProId}
+                  value={effectiveProId}
                   onChange={(e) => setSelectedProId(e.target.value)}
                   className="px-2.5 py-1.5 bg-slate-50 border border-slate-200 rounded-xl font-semibold text-xs text-slate-800 focus:outline-none focus:border-slate-400 cursor-pointer"
                 >

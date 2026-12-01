@@ -1,4 +1,6 @@
 import { Appointment, Comanda, ComandaItem, Professional, Service } from '../types';
+import { getCurrentMonthPrefix, toStudioDateString } from './date';
+import { calcPercentCents, distributeProportionalCents, fromCents, toCents } from './money';
 
 export interface ComandaItemBreakdown {
   item: ComandaItem;
@@ -27,6 +29,34 @@ export interface ComandaSplitResult {
   totalRevenue: number;
   totalCommissions: number;
   studioNetRevenue: number;
+}
+
+export interface CommissionBalanceEntry {
+  key: string; // `${comandaId}::${itemId}`
+  comandaId: string;
+  itemId: string;
+  itemName: string;
+  clientName: string;
+  date: string; // YYYY-MM-DD (America/Sao_Paulo)
+  grossAmount: number;
+  netAmount: number;
+  commissionPercentage: number;
+  commissionAmount: number;
+  payoutStatus: 'pendente' | 'pago';
+  payoutId?: string;
+  payoutAt?: string;
+}
+
+export interface ProfessionalCommissionSummary {
+  professionalId: string;
+  pendingAmount: number;
+  paidAmount: number;
+  totalEarned: number;
+  forecastAmount: number;
+  pendingCount: number;
+  paidCount: number;
+  pendingItems: CommissionBalanceEntry[];
+  paidItems: CommissionBalanceEntry[];
 }
 
 /**
@@ -125,33 +155,51 @@ export function getComandaProfessionalsLabel(
 }
 
 /**
- * Calcula o fator proporcional líquido da comanda após descontos.
- * Ex: subtotal 200, desconto 20 -> total 180 -> fator 0.90.
+ * Calcula a base líquida em centavos (subtotal - desconto, desconsiderando acréscimos financeiros)
+ * para rateio exato entre os itens da comanda.
  */
-export function getComandaEffectiveFactor(comanda: Comanda): number {
-  const subtotal =
-    comanda.subtotal > 0
-      ? comanda.subtotal
-      : (comanda.items || []).reduce((acc, it) => acc + it.price * (it.quantity || 1), 0);
-
-  if (subtotal <= 0) return 1;
-  const effectiveTotal = Math.max(0, subtotal - (comanda.discount || 0));
-  return Math.max(0, effectiveTotal / subtotal);
+export function getComandaNetForSplitCents(comanda: Comanda): number {
+  const itemsGrossCents = (comanda.items || []).reduce(
+    (acc, it) => acc + toCents(it.price) * Math.max(1, it.quantity || 1),
+    0
+  );
+  const subtotalCents = comanda.subtotal > 0 ? toCents(comanda.subtotal) : itemsGrossCents;
+  const discountCents = Math.min(subtotalCents, Math.max(0, toCents(comanda.discount || 0)));
+  return Math.max(0, subtotalCents - discountCents);
 }
 
 /**
- * Calcula o rateio completo da comanda: por item, por profissional, total de comissões e receita líquida do estabelecimento.
+ * Calcula o fator proporcional líquido da comanda após descontos.
+ */
+export function getComandaEffectiveFactor(comanda: Comanda): number {
+  const itemsGrossCents = (comanda.items || []).reduce(
+    (acc, it) => acc + toCents(it.price) * Math.max(1, it.quantity || 1),
+    0
+  );
+  const subtotalCents = comanda.subtotal > 0 ? toCents(comanda.subtotal) : itemsGrossCents;
+  if (subtotalCents <= 0) return 1;
+  const netCents = getComandaNetForSplitCents(comanda);
+  return Math.max(0, netCents / subtotalCents);
+}
+
+/**
+ * Calcula o rateio completo da comanda em centavos inteiros: por item, por profissional,
+ * total de comissões e receita líquida do estabelecimento.
+ * Respeita snapshots gravados em comandas já fechadas.
  */
 export function getComandaProfessionalSplit(
   comanda: Comanda,
   services: Service[],
   professionals: Professional[]
 ): ComandaSplitResult {
-  const effectiveFactor = getComandaEffectiveFactor(comanda);
   const items = comanda.items || [];
+  const grossWeightsCents = items.map(
+    (item) => toCents(item.price) * Math.max(1, item.quantity || 1)
+  );
+  const netBaseCents = getComandaNetForSplitCents(comanda);
+  const distributedNetCents = distributeProportionalCents(netBaseCents, grossWeightsCents);
 
-  const itemsBreakdown: ComandaItemBreakdown[] = items.map((item) => {
-    // Itens de produto sem profissional atribuído pertencem diretamente ao estabelecimento ('__studio__')
+  const itemsBreakdown: ComandaItemBreakdown[] = items.map((item, idx) => {
     const hasExplicitPro = Boolean(item.professionalId);
     const fallbackProId = item.type === 'servico' ? comanda.professionalId : '';
     const resolvedProId = hasExplicitPro ? item.professionalId! : fallbackProId || '__studio__';
@@ -163,70 +211,107 @@ export function getComandaProfessionalSplit(
         item.professionalName || pro?.name || comanda.professionalName || 'Profissional';
     }
 
-    const grossAmount = (item.price || 0) * (item.quantity || 1);
-    const netAmount = grossAmount * effectiveFactor;
+    const grossCents = grossWeightsCents[idx];
+    const useSnapshot =
+      comanda.status === 'fechada' && typeof item.netAmount === 'number';
+    const netCents = useSnapshot ? toCents(item.netAmount) : distributedNetCents[idx];
 
     const commissionPercentage =
       resolvedProId === '__studio__'
         ? 0
         : resolveItemCommissionPercentage(item, services, professionals, comanda.professionalId);
 
-    const commissionAmount = (netAmount * commissionPercentage) / 100;
+    const commissionCents =
+      comanda.status === 'fechada' && typeof item.commissionValue === 'number'
+        ? toCents(item.commissionValue)
+        : calcPercentCents(netCents, commissionPercentage);
 
     return {
       item,
       professionalId: resolvedProId,
       professionalName: resolvedProName,
-      grossAmount,
-      netAmount,
+      grossAmount: fromCents(grossCents),
+      netAmount: fromCents(netCents),
       commissionPercentage,
-      commissionAmount,
+      commissionAmount: fromCents(commissionCents),
     };
   });
 
-  const proMap = new Map<string, ProfessionalSplitSummary>();
+  const proAccumulator = new Map<
+    string,
+    {
+      professionalId: string;
+      professionalName: string;
+      itemsCount: number;
+      grossCents: number;
+      netCents: number;
+      commissionCents: number;
+      items: ComandaItemBreakdown[];
+    }
+  >();
 
   itemsBreakdown.forEach((bd) => {
-    const existing = proMap.get(bd.professionalId);
+    const qty = Math.max(1, bd.item.quantity || 1);
+    const existing = proAccumulator.get(bd.professionalId);
     if (existing) {
-      existing.itemsCount += bd.item.quantity || 1;
-      existing.grossRevenue += bd.grossAmount;
-      existing.netRevenue += bd.netAmount;
-      existing.commissionAmount += bd.commissionAmount;
+      existing.itemsCount += qty;
+      existing.grossCents += toCents(bd.grossAmount);
+      existing.netCents += toCents(bd.netAmount);
+      existing.commissionCents += toCents(bd.commissionAmount);
       existing.items.push(bd);
-      existing.effectiveCommissionRate =
-        existing.netRevenue > 0 ? (existing.commissionAmount / existing.netRevenue) * 100 : 0;
     } else {
-      proMap.set(bd.professionalId, {
+      proAccumulator.set(bd.professionalId, {
         professionalId: bd.professionalId,
         professionalName: bd.professionalName,
-        itemsCount: bd.item.quantity || 1,
-        grossRevenue: bd.grossAmount,
-        netRevenue: bd.netAmount,
-        commissionAmount: bd.commissionAmount,
-        effectiveCommissionRate: bd.commissionPercentage,
+        itemsCount: qty,
+        grossCents: toCents(bd.grossAmount),
+        netCents: toCents(bd.netAmount),
+        commissionCents: toCents(bd.commissionAmount),
         items: [bd],
       });
     }
   });
 
-  const byProfessional = Array.from(proMap.values()).sort(
-    (a, b) => b.netRevenue - a.netRevenue
-  );
+  const byProfessional: ProfessionalSplitSummary[] = Array.from(proAccumulator.values())
+    .map((acc) => {
+      const grossRevenue = fromCents(acc.grossCents);
+      const netRevenue = fromCents(acc.netCents);
+      const commissionAmount = fromCents(acc.commissionCents);
+      return {
+        professionalId: acc.professionalId,
+        professionalName: acc.professionalName,
+        itemsCount: acc.itemsCount,
+        grossRevenue,
+        netRevenue,
+        commissionAmount,
+        effectiveCommissionRate:
+          acc.netCents > 0 ? Number(((acc.commissionCents / acc.netCents) * 100).toFixed(2)) : 0,
+        items: acc.items,
+      };
+    })
+    .sort((a, b) => b.netRevenue - a.netRevenue);
 
-  const totalRevenue = Math.max(
-    0,
-    comanda.total ?? Math.max(0, (comanda.subtotal || 0) - (comanda.discount || 0))
+  const totalRevenueCents =
+    typeof comanda.total === 'number'
+      ? Math.max(0, toCents(comanda.total))
+      : netBaseCents + Math.max(0, toCents(comanda.surcharge || 0));
+
+  const totalCommissionsCents = itemsBreakdown.reduce(
+    (acc, bd) => acc + toCents(bd.commissionAmount),
+    0
   );
-  const totalCommissions = itemsBreakdown.reduce((acc, bd) => acc + bd.commissionAmount, 0);
-  const studioNetRevenue = Math.max(0, totalRevenue - totalCommissions);
+  const cardFeesCents = Math.max(0, toCents(comanda.cardFeeTotal || 0));
+  const studioNetRevenueCents = Math.max(
+    0,
+    totalRevenueCents - totalCommissionsCents - cardFeesCents
+  );
 
   return {
     itemsBreakdown,
     byProfessional,
-    totalRevenue,
-    totalCommissions,
-    studioNetRevenue,
+    totalRevenue: fromCents(totalRevenueCents),
+    totalCommissions: fromCents(totalCommissionsCents),
+    studioNetRevenue: fromCents(studioNetRevenueCents),
   };
 }
 
@@ -281,6 +366,16 @@ export function isAppointmentCoveredByClosedComanda(
 }
 
 /**
+ * Retorna a data de caixa (YYYY-MM-DD em America/Sao_Paulo) de uma comanda fechada.
+ */
+export function getComandaEffectiveDate(comanda: Comanda): string {
+  if (comanda.status === 'fechada') {
+    return toStudioDateString(comanda.closedAt || comanda.createdAt);
+  }
+  return toStudioDateString(comanda.createdAt);
+}
+
+/**
  * Calcula ganhos e volume de atendimentos de um profissional em determinado mês (YYYY-MM).
  */
 export function computeProfessionalMonthMetrics(
@@ -289,7 +384,7 @@ export function computeProfessionalMonthMetrics(
   appointments: Appointment[],
   services: Service[],
   professionals: Professional[],
-  monthPrefix: string = new Date().toISOString().slice(0, 7)
+  monthPrefix: string = getCurrentMonthPrefix()
 ): {
   grossRevenue: number;
   commissionEarnings: number;
@@ -297,45 +392,195 @@ export function computeProfessionalMonthMetrics(
 } {
   const closedMonthComandas = comandas.filter((c) => {
     if (c.status !== 'fechada') return false;
-    const dateRef = (c.closedAt || c.createdAt || '').slice(0, 10);
+    const dateRef = getComandaEffectiveDate(c);
     return dateRef.startsWith(monthPrefix);
   });
 
-  let grossRevenue = 0;
-  let commissionEarnings = 0;
+  let grossRevenueCents = 0;
+  let commissionEarningsCents = 0;
 
   closedMonthComandas.forEach((cmd) => {
     const share = getComandaRevenueForProfessional(cmd, professionalId, services, professionals);
     if (share.hasParticipation) {
-      grossRevenue += share.revenue;
-      commissionEarnings += share.commission;
+      grossRevenueCents += toCents(share.revenue);
+      commissionEarningsCents += toCents(share.commission);
     }
   });
 
   const proMonthApps = appointments.filter(
     (a) =>
       a.professionalId === professionalId &&
-      a.date.startsWith(monthPrefix) &&
+      toStudioDateString(a.date).startsWith(monthPrefix) &&
       a.status !== 'cancelado'
   );
 
-  // Inclui agendamentos concluídos/pagos que porventura não tenham comanda fechada associada
+  // Inclui apenas agendamentos efetivamente pagos que não possuam comanda fechada associada
   proMonthApps.forEach((app) => {
     if (
-      (app.status === 'concluido' || app.paymentStatus === 'pago') &&
+      app.paymentStatus === 'pago' &&
       !isAppointmentCoveredByClosedComanda(app, closedMonthComandas)
     ) {
       const srv = services.find((s) => s.id === app.serviceId);
       const pro = professionals.find((p) => p.id === professionalId);
-      const pct = srv?.commissionPercentage ?? pro?.commissionPercentage ?? 40;
-      grossRevenue += app.price || 0;
-      commissionEarnings += ((app.price || 0) * pct) / 100;
+      const pct =
+        typeof app.commissionPercentage === 'number'
+          ? app.commissionPercentage
+          : srv?.commissionPercentage ?? pro?.commissionPercentage ?? 40;
+      const priceCents = toCents(app.price || 0);
+      grossRevenueCents += priceCents;
+      commissionEarningsCents += calcPercentCents(priceCents, pct);
     }
   });
 
   return {
-    grossRevenue,
-    commissionEarnings,
+    grossRevenue: fromCents(grossRevenueCents),
+    commissionEarnings: fromCents(commissionEarningsCents),
     appointmentsCount: proMonthApps.length,
   };
+}
+
+/**
+ * Calcula os saldos individuais de repasse de comissão por profissional:
+ * - pendingAmount: comandas fechadas com itens pendentes de pagamento
+ * - paidAmount: comandas fechadas com itens já liquidados (payoutStatus === 'pago')
+ * - forecastAmount: comandas abertas + agendamentos em aberto/previstos (não garantido ainda)
+ */
+export function computeProfessionalCommissionBalances(
+  comandas: Comanda[],
+  appointments: Appointment[],
+  services: Service[],
+  professionals: Professional[],
+  options?: { monthPrefix?: string }
+): Record<string, ProfessionalCommissionSummary> {
+  const result: Record<string, ProfessionalCommissionSummary> = {};
+  const monthPrefix = options?.monthPrefix;
+
+  const ensureSummary = (proId: string): ProfessionalCommissionSummary => {
+    if (!result[proId]) {
+      result[proId] = {
+        professionalId: proId,
+        pendingAmount: 0,
+        paidAmount: 0,
+        totalEarned: 0,
+        forecastAmount: 0,
+        pendingCount: 0,
+        paidCount: 0,
+        pendingItems: [],
+        paidItems: [],
+      };
+    }
+    return result[proId];
+  };
+
+  professionals.forEach((p) => ensureSummary(p.id));
+
+  const centsAcc: Record<
+    string,
+    { pendingCents: number; paidCents: number; forecastCents: number }
+  > = {};
+  const getCents = (proId: string) => {
+    if (!centsAcc[proId]) {
+      centsAcc[proId] = { pendingCents: 0, paidCents: 0, forecastCents: 0 };
+    }
+    return centsAcc[proId];
+  };
+
+  const closedComandas = comandas.filter((c) => c.status === 'fechada');
+
+  closedComandas.forEach((cmd) => {
+    const cashDate = getComandaEffectiveDate(cmd);
+    if (monthPrefix && !cashDate.startsWith(monthPrefix)) {
+      return;
+    }
+
+    const split = getComandaProfessionalSplit(cmd, services, professionals);
+    split.itemsBreakdown.forEach((bd) => {
+      if (bd.professionalId === '__studio__' || bd.commissionAmount <= 0) return;
+
+      const summary = ensureSummary(bd.professionalId);
+      const acc = getCents(bd.professionalId);
+      const commCents = toCents(bd.commissionAmount);
+      const payoutStatus: 'pendente' | 'pago' =
+        bd.item.payoutStatus === 'pago' ? 'pago' : 'pendente';
+
+      const entry: CommissionBalanceEntry = {
+        key: `${cmd.id}::${bd.item.id}`,
+        comandaId: cmd.id,
+        itemId: bd.item.id,
+        itemName: bd.item.name,
+        clientName: cmd.clientName,
+        date: cashDate,
+        grossAmount: bd.grossAmount,
+        netAmount: bd.netAmount,
+        commissionPercentage: bd.commissionPercentage,
+        commissionAmount: bd.commissionAmount,
+        payoutStatus,
+        payoutId: bd.item.payoutId,
+        payoutAt: bd.item.payoutAt,
+      };
+
+      if (payoutStatus === 'pago') {
+        acc.paidCents += commCents;
+        summary.paidCount += 1;
+        summary.paidItems.push(entry);
+      } else {
+        acc.pendingCents += commCents;
+        summary.pendingCount += 1;
+        summary.pendingItems.push(entry);
+      }
+    });
+  });
+
+  // Previsão: comandas ainda abertas
+  comandas
+    .filter((c) => c.status === 'aberta')
+    .forEach((cmd) => {
+      const openDate = toStudioDateString(cmd.createdAt);
+      if (monthPrefix && !openDate.startsWith(monthPrefix)) return;
+      const split = getComandaProfessionalSplit(cmd, services, professionals);
+      split.itemsBreakdown.forEach((bd) => {
+        if (bd.professionalId === '__studio__' || bd.commissionAmount <= 0) return;
+        ensureSummary(bd.professionalId);
+        getCents(bd.professionalId).forecastCents += toCents(bd.commissionAmount);
+      });
+    });
+
+  // Previsão: agendamentos não cancelados sem comanda associada
+  appointments
+    .filter((a) => a.status !== 'cancelado' && a.paymentStatus !== 'pago')
+    .forEach((app) => {
+      const appDate = toStudioDateString(app.date);
+      if (monthPrefix && !appDate.startsWith(monthPrefix)) return;
+      const hasOpenOrClosedComanda = comandas.some(
+        (c) =>
+          (c.status === 'aberta' || c.status === 'fechada') &&
+          (c.id === app.comandaId ||
+            c.appointmentId === app.id ||
+            (c.appointmentIds && c.appointmentIds.includes(app.id)) ||
+            (c.items || []).some((it) => it.appointmentId === app.id))
+      );
+      if (hasOpenOrClosedComanda) return;
+
+      const srv = services.find((s) => s.id === app.serviceId);
+      const pro = professionals.find((p) => p.id === app.professionalId);
+      const pct =
+        typeof app.commissionPercentage === 'number'
+          ? app.commissionPercentage
+          : srv?.commissionPercentage ?? pro?.commissionPercentage ?? 40;
+      const commCents = calcPercentCents(toCents(app.price || 0), pct);
+      ensureSummary(app.professionalId);
+      getCents(app.professionalId).forecastCents += commCents;
+    });
+
+  Object.keys(result).forEach((proId) => {
+    const acc = getCents(proId);
+    result[proId].pendingAmount = fromCents(acc.pendingCents);
+    result[proId].paidAmount = fromCents(acc.paidCents);
+    result[proId].totalEarned = fromCents(acc.pendingCents + acc.paidCents);
+    result[proId].forecastAmount = fromCents(acc.forecastCents);
+    result[proId].pendingItems.sort((a, b) => b.date.localeCompare(a.date));
+    result[proId].paidItems.sort((a, b) => b.date.localeCompare(a.date));
+  });
+
+  return result;
 }

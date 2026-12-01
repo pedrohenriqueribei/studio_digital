@@ -18,6 +18,9 @@ import {
   getComandaRevenueForProfessional,
   isAppointmentCoveredByClosedComanda,
 } from '../../utils/commissions';
+import { getStudioMonthParts, toStudioDateString } from '../../utils/date';
+import { getComandaCashDate } from '../../utils/financialMetrics';
+import { calcPercentCents, fromCents, toCents } from '../../utils/money';
 
 interface IndicatorSummaryProps {
   appointments: Appointment[];
@@ -46,8 +49,16 @@ export const IndicatorSummary: React.FC<IndicatorSummaryProps> = ({
   onOpenNewAppointment,
   onOpenReports,
 }) => {
-  // Current month reference (ex: dynamic YYYY-MM)
-  const currentMonthPrefix = useMemo(() => new Date().toISOString().slice(0, 7), []);
+  // Current month reference in America/Sao_Paulo
+  const monthParts = useMemo(() => getStudioMonthParts(), []);
+  const currentMonthPrefix = monthParts.prefix;
+  const currentMonthLabel = useMemo(() => {
+    const names = [
+      'Janeiro', 'Fevereiro', 'Março', 'Abril', 'Maio', 'Junho',
+      'Julho', 'Agosto', 'Setembro', 'Outubro', 'Novembro', 'Dezembro',
+    ];
+    return `${names[monthParts.monthIndex] || ''} ${monthParts.year}`.trim();
+  }, [monthParts]);
 
   // Filter appointments by role if professional
   const scopedAppointments = useMemo(() => {
@@ -60,7 +71,7 @@ export const IndicatorSummary: React.FC<IndicatorSummaryProps> = ({
   // Appointments in the current month
   const monthAppointments = useMemo(() => {
     return scopedAppointments.filter(
-      (a) => a.date.startsWith(currentMonthPrefix) && a.status !== 'cancelado'
+      (a) => toStudioDateString(a.date).startsWith(currentMonthPrefix) && a.status !== 'cancelado'
     );
   }, [scopedAppointments, currentMonthPrefix]);
 
@@ -82,21 +93,20 @@ export const IndicatorSummary: React.FC<IndicatorSummaryProps> = ({
     };
   }, [monthAppointments]);
 
-  // 2. Receita Mensal (ou Comissão no Mês para perfil profissional)
+  // 2. Receita Mensal em regime de caixa (ou Comissão no Mês para perfil profissional)
   const revenueMetric = useMemo(() => {
     const isProView = currentRole === 'profissional' && Boolean(currentProfessional);
     const scopedComandas = isProView && currentProfessional
       ? comandas.filter((c) => comandaInvolvesProfessional(c, currentProfessional.id))
       : comandas;
 
-    const monthComandas = scopedComandas.filter((c) => {
-      if (c.status !== 'fechada') return false;
-      const date = c.closedAt || c.createdAt;
-      return date ? date.startsWith(currentMonthPrefix) : true;
-    });
+    const allClosedComandas = scopedComandas.filter((c) => c.status === 'fechada');
+    const monthComandas = allClosedComandas.filter((c) =>
+      getComandaCashDate(c).startsWith(currentMonthPrefix)
+    );
 
-    let closedComandaRevenue = 0;
-    let closedComandaCommission = 0;
+    let closedComandaRevenueCents = 0;
+    let closedComandaCommissionCents = 0;
 
     monthComandas.forEach((cmd) => {
       if (isProView && currentProfessional) {
@@ -106,51 +116,54 @@ export const IndicatorSummary: React.FC<IndicatorSummaryProps> = ({
           services,
           professionals
         );
-        closedComandaRevenue += share.revenue;
-        closedComandaCommission += share.commission;
+        closedComandaRevenueCents += toCents(share.revenue);
+        closedComandaCommissionCents += toCents(share.commission);
       } else {
-        closedComandaRevenue += cmd.total || 0;
+        closedComandaRevenueCents += toCents(cmd.total || 0);
       }
     });
 
-    let uncoveredRealizedRevenue = 0;
-    let uncoveredRealizedCommission = 0;
-    let scheduledRevenue = 0;
-    let scheduledCommission = 0;
+    let uncoveredRealizedRevenueCents = 0;
+    let uncoveredRealizedCommissionCents = 0;
+    let uncoveredRealizedCount = 0;
+    let scheduledRevenueCents = 0;
 
     monthAppointments.forEach((a) => {
-      const price = a.price || 0;
+      const priceCents = Math.max(0, toCents(a.price || 0));
       const srv = services.find((s) => s.id === a.serviceId);
       const pro = professionals.find((p) => p.id === a.professionalId);
-      const pct = srv?.commissionPercentage ?? pro?.commissionPercentage ?? 40;
-      const comm = (price * pct) / 100;
+      const pct =
+        typeof a.commissionPercentage === 'number'
+          ? a.commissionPercentage
+          : srv?.commissionPercentage ?? pro?.commissionPercentage ?? 40;
+      const commCents = calcPercentCents(priceCents, pct);
 
-      scheduledRevenue += price;
-      scheduledCommission += comm;
+      const isCovered = isAppointmentCoveredByClosedComanda(a, allClosedComandas);
+      if (!isCovered) {
+        scheduledRevenueCents += priceCents;
+      }
 
-      if (
-        (a.status === 'concluido' || a.paymentStatus === 'pago') &&
-        !isAppointmentCoveredByClosedComanda(a, monthComandas)
-      ) {
-        uncoveredRealizedRevenue += price;
-        uncoveredRealizedCommission += comm;
+      if (a.paymentStatus === 'pago' && !isCovered) {
+        uncoveredRealizedRevenueCents += priceCents;
+        uncoveredRealizedCommissionCents += commCents;
+        uncoveredRealizedCount += 1;
       }
     });
 
-    const realizedRevenue = closedComandaRevenue + uncoveredRealizedRevenue;
-    const realizedCommission = closedComandaCommission + uncoveredRealizedCommission;
-
-    const totalRevenue = realizedRevenue > 0 ? realizedRevenue : scheduledRevenue;
-    const totalCommission = realizedCommission > 0 ? realizedCommission : scheduledCommission;
-    const displayValue = isProView ? totalCommission : totalRevenue;
-    const ticketMedio = monthAppointments.length > 0 ? totalRevenue / monthAppointments.length : 0;
+    const realizedRevenue = fromCents(closedComandaRevenueCents + uncoveredRealizedRevenueCents);
+    const realizedCommission = fromCents(closedComandaCommissionCents + uncoveredRealizedCommissionCents);
+    const scheduledRevenue = fromCents(scheduledRevenueCents);
+    const displayValue = isProView ? realizedCommission : realizedRevenue;
+    const paidTransactionsCount = monthComandas.length + uncoveredRealizedCount;
+    const ticketMedio = paidTransactionsCount > 0 ? realizedRevenue / paidTransactionsCount : 0;
 
     return {
       total: displayValue,
-      grossTotal: totalRevenue,
+      grossTotal: realizedRevenue,
       ticketMedio,
       comandasCount: monthComandas.length,
       realizedRevenue,
+      scheduledRevenue,
     };
   }, [comandas, currentRole, currentProfessional, monthAppointments, currentMonthPrefix, services, professionals]);
 
@@ -192,7 +205,7 @@ export const IndicatorSummary: React.FC<IndicatorSummaryProps> = ({
     const totalClients = clients.length;
     // Clients who visited once or recently
     const newClients = clients.filter(
-      (c) => (c.totalVisits || 0) <= 1 || (c.lastVisit && c.lastVisit.startsWith(currentMonthPrefix))
+      (c) => (c.totalVisits || 0) <= 1 || toStudioDateString(c.lastVisit).startsWith(currentMonthPrefix)
     ).length;
 
     const recurringClients = clients.filter((c) => (c.totalVisits || 0) > 1).length;
@@ -213,7 +226,7 @@ export const IndicatorSummary: React.FC<IndicatorSummaryProps> = ({
         <div className="flex items-center gap-2">
           <div className="w-2 h-2 rounded-full bg-blue-600 animate-pulse" />
           <h2 className="text-xs font-bold uppercase tracking-wider text-slate-500">
-            Resumo de Indicadores · Mês Atual (Outubro 2026)
+            Resumo de Indicadores · Mês Atual ({currentMonthLabel})
           </h2>
         </div>
         <span className="text-[11px] text-slate-400 font-mono hidden sm:inline">
@@ -279,12 +292,20 @@ export const IndicatorSummary: React.FC<IndicatorSummaryProps> = ({
           <div className="mt-3 pt-2.5 border-t border-slate-100 flex items-center justify-between text-[11px]">
             <div className="flex items-center gap-1 text-emerald-600 font-medium">
               <TrendingUp className="w-3.5 h-3.5" />
-              <span>{currentRole === 'profissional' ? 'Sua Produção:' : 'Ticket Médio:'}</span>
+              <span>
+                {currentRole === 'profissional'
+                  ? 'Sua Produção:'
+                  : revenueMetric.realizedRevenue > 0
+                  ? 'Ticket Médio:'
+                  : 'Previsto Agenda:'}
+              </span>
             </div>
             <span className="font-mono font-bold text-slate-800">
               {currentRole === 'profissional'
-                ? `R$ ${revenueMetric.grossTotal.toLocaleString('pt-BR', { minimumFractionDigits: 0 })}`
-                : `R$ ${revenueMetric.ticketMedio.toLocaleString('pt-BR', { minimumFractionDigits: 0 })}`}
+                ? `R$ ${revenueMetric.grossTotal.toLocaleString('pt-BR', { minimumFractionDigits: 2 })}`
+                : revenueMetric.realizedRevenue > 0
+                ? `R$ ${revenueMetric.ticketMedio.toLocaleString('pt-BR', { minimumFractionDigits: 2 })}`
+                : `R$ ${revenueMetric.scheduledRevenue.toLocaleString('pt-BR', { minimumFractionDigits: 2 })}`}
             </span>
           </div>
         </div>

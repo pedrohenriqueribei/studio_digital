@@ -18,7 +18,21 @@ import {
   BarChart2,
   CalendarDays,
   Sparkles,
+  AreaChart as AreaChartIcon,
 } from 'lucide-react';
+import {
+  ResponsiveContainer,
+  ComposedChart,
+  BarChart,
+  Area,
+  Bar,
+  Line,
+  XAxis,
+  YAxis,
+  CartesianGrid,
+  Tooltip,
+  Legend,
+} from 'recharts';
 import { useApp } from '../../context/AppContext';
 import { WeeklyPerformanceChart } from './WeeklyPerformanceChart';
 import { FinancialDashboard } from './FinancialDashboard';
@@ -26,7 +40,34 @@ import { IndicatorSummary } from './IndicatorSummary';
 import { MonthlyGoalCard } from './MonthlyGoalCard';
 import { ReportsManager } from '../reports/ReportsManager';
 import { TopPerformersRanking } from './TopPerformersRanking';
-import { getTodayDateString } from '../../utils/date';
+import {
+  STUDIO_TIME_ZONE,
+  addDaysToDate,
+  getDaysInMonth,
+  getTodayDateString,
+  toStudioDateString,
+} from '../../utils/date';
+import {
+  comandaInvolvesProfessional,
+  getComandaRevenueForProfessional,
+  isAppointmentCoveredByClosedComanda,
+} from '../../utils/commissions';
+import { getComandaCashDate } from '../../utils/financialMetrics';
+import { fromCents, toCents } from '../../utils/money';
+
+type ConsolidatedPeriod = '7d' | '30d' | '90d' | '6m' | '12m';
+type ConsolidatedChartMode = 'area' | 'barras';
+
+const formatBRL = (value: number): string =>
+  (Number.isFinite(value) ? value : 0).toLocaleString('pt-BR', {
+    minimumFractionDigits: 2,
+    maximumFractionDigits: 2,
+  });
+
+const MONTH_ABBR_PT = [
+  'Jan', 'Fev', 'Mar', 'Abr', 'Mai', 'Jun',
+  'Jul', 'Ago', 'Set', 'Out', 'Nov', 'Dez',
+];
 
 export const ExecutiveDashboard: React.FC = () => {
   const {
@@ -34,9 +75,13 @@ export const ExecutiveDashboard: React.FC = () => {
     managedBusinesses,
     currentRole,
     currentProfessional,
+    appointments,
     activeAppointments,
+    professionals,
     activeProfessionals,
+    services,
     activeServices,
+    comandas,
     activeComandas,
     activeClients,
     setActiveTab,
@@ -49,33 +94,285 @@ export const ExecutiveDashboard: React.FC = () => {
   const todayStr = getTodayDateString();
 
   const todayAppointments = useMemo(() => {
-    return activeAppointments.filter((a) => a.date === todayStr && a.status !== 'cancelado');
+    return activeAppointments.filter(
+      (a) => toStudioDateString(a.date) === todayStr && a.status !== 'cancelado'
+    );
   }, [activeAppointments, todayStr]);
 
-  const inServiceNow = useMemo(() => {
-    return todayAppointments.filter((a) => a.status === 'em_atendimento');
-  }, [todayAppointments]);
-
-  const nextUpcoming = useMemo(() => {
-    return todayAppointments
-      .filter((a) => a.status === 'agendado' || a.status === 'confirmado')
-      .sort((a, b) => a.startTime.localeCompare(b.startTime));
-  }, [todayAppointments]);
-
-  // Financial aggregates
-  const todayRevenue = useMemo(() => {
-    return activeComandas
-      .filter((c) => c.status === 'fechada')
-      .reduce((acc, c) => acc + c.total, 0);
-  }, [activeComandas]);
-
-  const monthRevenue = useMemo(() => {
-    return activeComandas
-      .filter((c) => c.status === 'fechada')
-      .reduce((acc, c) => acc + c.total, 0);
-  }, [activeComandas]);
-
   const [dashboardView, setDashboardView] = useState<'operacional' | 'relatorios'>('operacional');
+  const [consolidatedPeriod, setConsolidatedPeriod] = useState<ConsolidatedPeriod>('30d');
+  const [consolidatedChartMode, setConsolidatedChartMode] = useState<ConsolidatedChartMode>('area');
+  const [consolidatedScope, setConsolidatedScope] = useState<'unidade' | 'rede'>('unidade');
+
+  // Escopo efetivo de dados para o gráfico consolidado por período
+  const consolidatedDataSource = useMemo(() => {
+    const isNetwork = consolidatedScope === 'rede' && managedBusinesses.length > 1 && currentRole !== 'profissional';
+    const allowedBizIds = isNetwork
+      ? new Set(managedBusinesses.map((b) => b.id))
+      : new Set(currentBusiness ? [currentBusiness.id] : []);
+
+    const scopedComandasRaw = isNetwork
+      ? comandas.filter((c) => allowedBizIds.has(c.businessId))
+      : activeComandas;
+    const scopedAppointmentsRaw = isNetwork
+      ? appointments.filter((a) => allowedBizIds.has(a.businessId))
+      : activeAppointments;
+    const scopedServices = isNetwork ? services : activeServices;
+    const scopedProfessionals = isNetwork ? professionals : activeProfessionals;
+
+    if (currentRole === 'profissional' && currentProfessional) {
+      return {
+        comandas: scopedComandasRaw.filter((c) =>
+          comandaInvolvesProfessional(c, currentProfessional.id)
+        ),
+        appointments: scopedAppointmentsRaw.filter(
+          (a) => a.professionalId === currentProfessional.id
+        ),
+        services: scopedServices,
+        professionals: scopedProfessionals,
+        isNetwork: false,
+      };
+    }
+
+    return {
+      comandas: scopedComandasRaw,
+      appointments: scopedAppointmentsRaw,
+      services: scopedServices,
+      professionals: scopedProfessionals,
+      isNetwork,
+    };
+  }, [
+    consolidatedScope,
+    managedBusinesses,
+    currentRole,
+    currentBusiness,
+    comandas,
+    activeComandas,
+    appointments,
+    activeAppointments,
+    services,
+    activeServices,
+    professionals,
+    activeProfessionals,
+    currentProfessional,
+  ]);
+
+  // Agregação do faturamento consolidado por período para o Recharts
+  const consolidatedPeriodAnalysis = useMemo(() => {
+    const {
+      comandas: srcComandas,
+      appointments: srcAppointments,
+      services: srcServices,
+      professionals: srcPros,
+    } = consolidatedDataSource;
+
+    const isProView = currentRole === 'profissional' && Boolean(currentProfessional);
+    const closedComandas = srcComandas.filter((c) => c.status === 'fechada');
+    const validAppointments = srcAppointments.filter((a) => a.status !== 'cancelado');
+
+    const getComandaAmountCents = (cmd: typeof srcComandas[number]) => {
+      if (isProView && currentProfessional) {
+        return Math.max(
+          0,
+          toCents(
+            getComandaRevenueForProfessional(cmd, currentProfessional.id, srcServices, srcPros)
+              .revenue
+          )
+        );
+      }
+      return Math.max(0, toCents(cmd.total || 0));
+    };
+
+    const getComandaDate = (cmd: typeof srcComandas[number]) => getComandaCashDate(cmd);
+
+    // Define os buckets do período selecionado
+    interface BucketDef {
+      key: string;
+      label: string;
+      fullLabel: string;
+      startDate: string;
+      endDate: string;
+    }
+
+    const buckets: BucketDef[] = [];
+    const todayParts = todayStr.split('-').map(Number);
+
+    let periodStartStr = todayStr;
+    let prevStartStr = todayStr;
+    let prevEndStr = todayStr;
+
+    if (consolidatedPeriod === '7d' || consolidatedPeriod === '30d') {
+      const totalDays = consolidatedPeriod === '7d' ? 7 : 30;
+      periodStartStr = addDaysToDate(todayStr, -(totalDays - 1));
+      prevEndStr = addDaysToDate(periodStartStr, -1);
+      prevStartStr = addDaysToDate(prevEndStr, -(totalDays - 1));
+
+      for (let i = totalDays - 1; i >= 0; i--) {
+        const dStr = addDaysToDate(todayStr, -i);
+        const [, mm, dd] = dStr.split('-');
+        const [y, m, d] = dStr.split('-').map(Number);
+        const dateInstance = new Date(Date.UTC(y, m - 1, d, 12, 0, 0));
+        const weekdayShort = dateInstance
+          .toLocaleDateString('pt-BR', { weekday: 'short', timeZone: STUDIO_TIME_ZONE })
+          .replace('.', '');
+        buckets.push({
+          key: dStr,
+          label: `${dd}/${mm}`,
+          fullLabel: `${weekdayShort.charAt(0).toUpperCase() + weekdayShort.slice(1)}, ${dd}/${mm}/${y}`,
+          startDate: dStr,
+          endDate: dStr,
+        });
+      }
+    } else if (consolidatedPeriod === '90d') {
+      // 13 semanas (~91 dias) agrupadas semanalmente
+      const totalWeeks = 13;
+      const totalDays = totalWeeks * 7;
+      periodStartStr = addDaysToDate(todayStr, -(totalDays - 1));
+      prevEndStr = addDaysToDate(periodStartStr, -1);
+      prevStartStr = addDaysToDate(prevEndStr, -(totalDays - 1));
+
+      for (let w = 0; w < totalWeeks; w++) {
+        const start = addDaysToDate(periodStartStr, w * 7);
+        const end = addDaysToDate(start, 6);
+        const [, sm, sd] = start.split('-');
+        const [, em, ed] = end.split('-');
+        buckets.push({
+          key: start,
+          label: `${sd}/${sm}`,
+          fullLabel: `Semana ${sd}/${sm} a ${ed}/${em}`,
+          startDate: start,
+          endDate: end,
+        });
+      }
+    } else {
+      // '6m' ou '12m': agrupamento mensal seguro em UTC meio-dia
+      const monthsCount = consolidatedPeriod === '6m' ? 6 : 12;
+      const firstMonthDate = new Date(Date.UTC(todayParts[0], todayParts[1] - 1 - (monthsCount - 1), 1, 12, 0, 0));
+      const prevFirstMonthDate = new Date(Date.UTC(firstMonthDate.getUTCFullYear(), firstMonthDate.getUTCMonth() - monthsCount, 1, 12, 0, 0));
+      const prevLastMonthDate = new Date(Date.UTC(firstMonthDate.getUTCFullYear(), firstMonthDate.getUTCMonth(), 0, 12, 0, 0));
+
+      const toUTCDateStr = (d: Date) =>
+        `${d.getUTCFullYear()}-${String(d.getUTCMonth() + 1).padStart(2, '0')}-${String(d.getUTCDate()).padStart(2, '0')}`;
+
+      periodStartStr = toUTCDateStr(firstMonthDate);
+      prevStartStr = toUTCDateStr(prevFirstMonthDate);
+      prevEndStr = toUTCDateStr(prevLastMonthDate);
+
+      for (let m = 0; m < monthsCount; m++) {
+        const mStart = new Date(Date.UTC(firstMonthDate.getUTCFullYear(), firstMonthDate.getUTCMonth() + m, 1, 12, 0, 0));
+        const mYear = mStart.getUTCFullYear();
+        const mOneBased = mStart.getUTCMonth() + 1;
+        const mLastDay = getDaysInMonth(mYear, mOneBased);
+        const monthPrefix = `${mYear}-${String(mOneBased).padStart(2, '0')}`;
+        const monthAbbr = MONTH_ABBR_PT[mStart.getUTCMonth()];
+        const yy = String(mYear).slice(-2);
+        buckets.push({
+          key: monthPrefix,
+          label: `${monthAbbr}/${yy}`,
+          fullLabel: `${monthAbbr} de ${mYear}`,
+          startDate: `${monthPrefix}-01`,
+          endDate: `${monthPrefix}-${String(mLastDay).padStart(2, '0')}`,
+        });
+      }
+    }
+
+    const chartSeries = buckets.map((bucket) => {
+      const bucketComandas = closedComandas.filter((c) => {
+        const d = getComandaDate(c);
+        return d >= bucket.startDate && d <= bucket.endDate;
+      });
+      const bucketApps = validAppointments.filter((a) => {
+        const d = toStudioDateString(a.date);
+        return d >= bucket.startDate && d <= bucket.endDate;
+      });
+
+      const comandasRevenueCents = bucketComandas.reduce((sum, c) => sum + getComandaAmountCents(c), 0);
+
+      let uncoveredCompletedRevenueCents = 0;
+      let scheduledOpenRevenueCents = 0;
+      let uncoveredCompletedCount = 0;
+      let scheduledOpenCount = 0;
+
+      bucketApps.forEach((app) => {
+        if (isAppointmentCoveredByClosedComanda(app, closedComandas)) return;
+        const priceCents = Math.max(0, toCents(app.price || 0));
+        if (app.paymentStatus === 'pago') {
+          uncoveredCompletedRevenueCents += priceCents;
+          uncoveredCompletedCount += 1;
+        } else {
+          scheduledOpenRevenueCents += priceCents;
+          scheduledOpenCount += 1;
+        }
+      });
+
+      const realizadoCents = comandasRevenueCents + uncoveredCompletedRevenueCents;
+      const previstoCents = scheduledOpenRevenueCents;
+      const consolidadoCents = realizadoCents + previstoCents;
+      const realizado = fromCents(realizadoCents);
+      const previsto = fromCents(previstoCents);
+      const consolidado = fromCents(consolidadoCents);
+      const transacoes = bucketComandas.length + uncoveredCompletedCount + scheduledOpenCount;
+
+      return {
+        key: bucket.key,
+        label: bucket.label,
+        fullLabel: bucket.fullLabel,
+        realizado,
+        previsto,
+        consolidado,
+        transacoes,
+        ticketMedio: transacoes > 0 ? consolidado / transacoes : 0,
+      };
+    });
+
+    const totalRealizado = fromCents(chartSeries.reduce((sum, item) => sum + toCents(item.realizado), 0));
+    const totalPrevisto = fromCents(chartSeries.reduce((sum, item) => sum + toCents(item.previsto), 0));
+    const totalConsolidado = fromCents(toCents(totalRealizado) + toCents(totalPrevisto));
+    const totalTransacoes = chartSeries.reduce((sum, item) => sum + item.transacoes, 0);
+    const ticketMedio = totalTransacoes > 0 ? totalConsolidado / totalTransacoes : 0;
+    const realizadoPct = totalConsolidado > 0 ? Math.round((totalRealizado / totalConsolidado) * 100) : 0;
+
+    // Período anterior equivalente para comparativo percentual
+    const prevClosedComandas = closedComandas.filter((c) => {
+      const d = getComandaDate(c);
+      return d >= prevStartStr && d <= prevEndStr;
+    });
+    const prevApps = validAppointments.filter((a) => {
+      const d = toStudioDateString(a.date);
+      return d >= prevStartStr && d <= prevEndStr;
+    });
+    const prevComandasRevCents = prevClosedComandas.reduce((sum, c) => sum + getComandaAmountCents(c), 0);
+    const prevAppsRevCents = prevApps.reduce((sum, a) => {
+      if (isAppointmentCoveredByClosedComanda(a, closedComandas)) return sum;
+      return sum + Math.max(0, toCents(a.price || 0));
+    }, 0);
+    const prevTotalConsolidado = fromCents(prevComandasRevCents + prevAppsRevCents);
+    const deltaPct =
+      prevTotalConsolidado > 0
+        ? ((totalConsolidado - prevTotalConsolidado) / prevTotalConsolidado) * 100
+        : null;
+
+    const peakBucket = [...chartSeries].sort((a, b) => b.consolidado - a.consolidado)[0] || null;
+
+    const formatBRShort = (iso: string) => {
+      const [y, m, d] = iso.split('-');
+      return `${d}/${m}/${y}`;
+    };
+
+    return {
+      chartSeries,
+      totalRealizado,
+      totalPrevisto,
+      totalConsolidado,
+      totalTransacoes,
+      ticketMedio,
+      realizadoPct,
+      deltaPct,
+      peakBucket,
+      rangeLabel: `${formatBRShort(periodStartStr)} até ${formatBRShort(todayStr)}`,
+      hasData: totalConsolidado > 0,
+    };
+  }, [consolidatedDataSource, consolidatedPeriod, currentRole, currentProfessional, todayStr]);
 
   return (
     <div className="space-y-6">
@@ -88,7 +385,12 @@ export const ExecutiveDashboard: React.FC = () => {
                 Painel {currentRole.toUpperCase()} · {currentBusiness?.tradeName || 'Studio'}
               </span>
               <span className="text-xs text-slate-400">
-                · Hoje, {new Date().toLocaleDateString('pt-BR', { day: 'numeric', month: 'long' })}
+                · Hoje,{' '}
+                {new Date().toLocaleDateString('pt-BR', {
+                  day: 'numeric',
+                  month: 'long',
+                  timeZone: STUDIO_TIME_ZONE,
+                })}
               </span>
             </div>
             <h1 className="text-2xl sm:text-3xl font-extrabold tracking-tight text-white">
@@ -219,6 +521,442 @@ export const ExecutiveDashboard: React.FC = () => {
 
       {/* Componente de Metas Mensais: Meta de Faturamento & Barra de Progresso Comparativa Realizado vs Esperado */}
       <MonthlyGoalCard onNavigateTab={setActiveTab} />
+
+      {/* Recharts: Faturamento Consolidado por Período (Acompanhamento Financeiro para Gestores) */}
+      <section className="bg-white rounded-2xl border border-slate-200 shadow-2xs overflow-hidden">
+        {/* Header & Controls */}
+        <div className="p-5 sm:p-6 border-b border-slate-100 flex flex-col xl:flex-row xl:items-center justify-between gap-4">
+          <div className="flex items-start gap-3">
+            <div className="p-2.5 bg-slate-900 text-white rounded-xl shadow-2xs shrink-0">
+              <TrendingUp className="w-4 h-4 text-emerald-400" />
+            </div>
+            <div>
+              <div className="flex items-center gap-2 flex-wrap">
+                <h3 className="text-base font-extrabold text-slate-900 tracking-tight">
+                  Faturamento Consolidado por Período
+                </h3>
+                <span className="text-[10px] font-mono font-bold uppercase tracking-wider bg-emerald-50 text-emerald-700 px-2 py-0.5 rounded-md border border-emerald-200/70">
+                  Recharts
+                </span>
+              </div>
+              <p className="text-xs text-slate-500 mt-0.5">
+                {consolidatedDataSource.isNetwork
+                  ? `Consolidado da Rede (${managedBusinesses.length} unidades) · `
+                  : `${currentBusiness?.tradeName || 'Studio'} · `}
+                <span className="font-mono">{consolidatedPeriodAnalysis.rangeLabel}</span>
+              </p>
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2">
+            {/* Unit vs Network Consolidated Toggle */}
+            {managedBusinesses.length > 1 && currentRole !== 'profissional' && (
+              <div className="flex items-center bg-slate-100 p-1 rounded-xl border border-slate-200 text-xs">
+                <button
+                  type="button"
+                  onClick={() => setConsolidatedScope('unidade')}
+                  className={`px-2.5 py-1.5 rounded-lg font-semibold transition-all cursor-pointer ${
+                    consolidatedScope === 'unidade'
+                      ? 'bg-white text-slate-900 shadow-2xs'
+                      : 'text-slate-600 hover:text-slate-900'
+                  }`}
+                >
+                  Unidade Atual
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setConsolidatedScope('rede')}
+                  className={`px-2.5 py-1.5 rounded-lg font-semibold transition-all cursor-pointer flex items-center gap-1 ${
+                    consolidatedScope === 'rede'
+                      ? 'bg-white text-indigo-700 shadow-2xs'
+                      : 'text-slate-600 hover:text-slate-900'
+                  }`}
+                >
+                  <Building2 className="w-3.5 h-3.5" />
+                  <span>Rede ({managedBusinesses.length})</span>
+                </button>
+              </div>
+            )}
+
+            {/* Period Selector */}
+            <div className="flex items-center bg-slate-100 p-1 rounded-xl border border-slate-200 text-xs">
+              {(
+                [
+                  { id: '7d', label: '7D' },
+                  { id: '30d', label: '30D' },
+                  { id: '90d', label: '90D' },
+                  { id: '6m', label: '6M' },
+                  { id: '12m', label: '12M' },
+                ] as const
+              ).map((p) => (
+                <button
+                  key={p.id}
+                  type="button"
+                  onClick={() => setConsolidatedPeriod(p.id)}
+                  className={`px-2.5 py-1.5 rounded-lg font-mono font-bold transition-all cursor-pointer ${
+                    consolidatedPeriod === p.id
+                      ? 'bg-slate-900 text-white shadow-2xs'
+                      : 'text-slate-600 hover:text-slate-900'
+                  }`}
+                >
+                  {p.label}
+                </button>
+              ))}
+            </div>
+
+            {/* Chart Type Switcher */}
+            <div className="flex items-center bg-slate-100 p-1 rounded-xl border border-slate-200 text-xs">
+              <button
+                type="button"
+                onClick={() => setConsolidatedChartMode('area')}
+                className={`px-2.5 py-1.5 rounded-lg font-semibold transition-all cursor-pointer flex items-center gap-1.5 ${
+                  consolidatedChartMode === 'area'
+                    ? 'bg-white text-slate-900 shadow-2xs'
+                    : 'text-slate-600 hover:text-slate-900'
+                }`}
+              >
+                <AreaChartIcon className="w-3.5 h-3.5 text-emerald-600" />
+                <span>Tendência</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => setConsolidatedChartMode('barras')}
+                className={`px-2.5 py-1.5 rounded-lg font-semibold transition-all cursor-pointer flex items-center gap-1.5 ${
+                  consolidatedChartMode === 'barras'
+                    ? 'bg-white text-slate-900 shadow-2xs'
+                    : 'text-slate-600 hover:text-slate-900'
+                }`}
+              >
+                <BarChart2 className="w-3.5 h-3.5 text-indigo-600" />
+                <span>Barras</span>
+              </button>
+            </div>
+          </div>
+        </div>
+
+        {/* Summary KPI Strip */}
+        <div className="grid grid-cols-2 lg:grid-cols-4 gap-3 p-5 sm:p-6 bg-slate-50/50 border-b border-slate-100">
+          <div className="bg-white p-3.5 rounded-xl border border-slate-200 shadow-2xs">
+            <div className="flex items-center justify-between text-xs mb-1">
+              <span className="font-semibold text-slate-600 text-[11px] uppercase tracking-wider">
+                Total Consolidado
+              </span>
+              <DollarSign className="w-3.5 h-3.5 text-emerald-600" />
+            </div>
+            <p className="text-xl font-extrabold text-slate-900 font-mono tabular-nums">
+              R$ {formatBRL(consolidatedPeriodAnalysis.totalConsolidado)}
+            </p>
+            <div className="mt-1 flex items-center gap-1.5 text-[10px]">
+              {consolidatedPeriodAnalysis.deltaPct !== null ? (
+                <span
+                  className={`font-mono font-bold px-1.5 py-0.5 rounded ${
+                    consolidatedPeriodAnalysis.deltaPct >= 0
+                      ? 'bg-emerald-50 text-emerald-700'
+                      : 'bg-rose-50 text-rose-700'
+                  }`}
+                >
+                  {consolidatedPeriodAnalysis.deltaPct >= 0 ? '+' : ''}
+                  {consolidatedPeriodAnalysis.deltaPct.toFixed(1)}% vs anterior
+                </span>
+              ) : (
+                <span className="text-slate-400">Realizado + previsto no período</span>
+              )}
+            </div>
+          </div>
+
+          <div className="bg-white p-3.5 rounded-xl border border-slate-200 shadow-2xs">
+            <div className="flex items-center justify-between text-xs mb-1">
+              <span className="font-semibold text-emerald-700 text-[11px] uppercase tracking-wider">
+                Realizado (Caixa)
+              </span>
+              <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600" />
+            </div>
+            <p className="text-xl font-extrabold text-emerald-600 font-mono tabular-nums">
+              R$ {formatBRL(consolidatedPeriodAnalysis.totalRealizado)}
+            </p>
+            <span className="text-[10px] text-slate-400 block mt-1">
+              {consolidatedPeriodAnalysis.realizadoPct}% do total consolidado
+            </span>
+          </div>
+
+          <div className="bg-white p-3.5 rounded-xl border border-slate-200 shadow-2xs">
+            <div className="flex items-center justify-between text-xs mb-1">
+              <span className="font-semibold text-indigo-700 text-[11px] uppercase tracking-wider">
+                Previsto (Agenda)
+              </span>
+              <CalendarDays className="w-3.5 h-3.5 text-indigo-500" />
+            </div>
+            <p className="text-xl font-extrabold text-indigo-600 font-mono tabular-nums">
+              R$ {formatBRL(consolidatedPeriodAnalysis.totalPrevisto)}
+            </p>
+            <span className="text-[10px] text-slate-400 block mt-1">
+              Atendimentos agendados em aberto
+            </span>
+          </div>
+
+          <div className="bg-white p-3.5 rounded-xl border border-slate-200 shadow-2xs">
+            <div className="flex items-center justify-between text-xs mb-1">
+              <span className="font-semibold text-amber-700 text-[11px] uppercase tracking-wider">
+                Ticket Médio &amp; Pico
+              </span>
+              <Sparkles className="w-3.5 h-3.5 text-amber-500" />
+            </div>
+            <p className="text-xl font-extrabold text-slate-900 font-mono tabular-nums">
+              R$ {formatBRL(consolidatedPeriodAnalysis.ticketMedio)}
+            </p>
+            <span className="text-[10px] text-slate-400 block mt-1 truncate">
+              {consolidatedPeriodAnalysis.peakBucket && consolidatedPeriodAnalysis.peakBucket.consolidado > 0
+                ? `Pico: ${consolidatedPeriodAnalysis.peakBucket.label} (R$ ${formatBRL(consolidatedPeriodAnalysis.peakBucket.consolidado)})`
+                : `${consolidatedPeriodAnalysis.totalTransacoes} registros no período`}
+            </span>
+          </div>
+        </div>
+
+        {/* Recharts Canvas */}
+        <div className="p-4 sm:p-6">
+          <div className="w-full h-72 sm:h-80">
+            <ResponsiveContainer width="100%" height="100%">
+              {consolidatedChartMode === 'area' ? (
+                <ComposedChart
+                  data={consolidatedPeriodAnalysis.chartSeries}
+                  margin={{ top: 16, right: 16, left: 0, bottom: 0 }}
+                >
+                  <defs>
+                    <linearGradient id="consolidatedRevenueFill" x1="0" y1="0" x2="0" y2="1">
+                      <stop offset="5%" stopColor="#10b981" stopOpacity={0.28} />
+                      <stop offset="95%" stopColor="#10b981" stopOpacity={0.0} />
+                    </linearGradient>
+                    <linearGradient id="realizedRevenueFill" x1="0" y1="0" x2="0" y2="1">
+                      <stop offset="5%" stopColor="#0f172a" stopOpacity={0.12} />
+                      <stop offset="95%" stopColor="#0f172a" stopOpacity={0.0} />
+                    </linearGradient>
+                  </defs>
+                  <CartesianGrid strokeDasharray="3 3" vertical={false} stroke="#f1f5f9" />
+                  <XAxis
+                    dataKey="label"
+                    axisLine={{ stroke: '#e2e8f0' }}
+                    tickLine={false}
+                    minTickGap={18}
+                    tick={{ fill: '#64748b', fontSize: 11, fontFamily: 'monospace' }}
+                  />
+                  <YAxis
+                    axisLine={false}
+                    tickLine={false}
+                    tick={{ fill: '#475569', fontSize: 11, fontFamily: 'monospace' }}
+                    tickFormatter={(val) =>
+                      val >= 1000 ? `R$${(val / 1000).toFixed(1)}k` : `R$${val}`
+                    }
+                  />
+                  <Tooltip
+                    content={({ active, payload }) => {
+                      if (!active || !payload || !payload.length) return null;
+                      const item = payload[0].payload;
+                      return (
+                        <div className="bg-slate-900 text-white p-3.5 rounded-xl shadow-xl border border-slate-800 text-xs min-w-[230px]">
+                          <div className="flex items-center justify-between pb-2 mb-2 border-b border-slate-800">
+                            <span className="font-bold text-slate-100">{item.fullLabel}</span>
+                            <span className="text-[10px] font-mono text-slate-400">
+                              {item.transacoes} mov.
+                            </span>
+                          </div>
+                          <div className="space-y-1.5">
+                            <div className="flex justify-between items-center text-emerald-300 font-bold">
+                              <span className="flex items-center gap-1.5">
+                                <span className="w-2.5 h-2.5 rounded-sm bg-emerald-500" />
+                                Consolidado:
+                              </span>
+                              <span className="font-mono text-emerald-400">
+                                R$ {formatBRL(item.consolidado)}
+                              </span>
+                            </div>
+                            <div className="flex justify-between items-center text-slate-200">
+                              <span className="flex items-center gap-1.5">
+                                <span className="w-2.5 h-2.5 rounded-sm bg-slate-400" />
+                                Realizado (Caixa):
+                              </span>
+                              <span className="font-mono font-semibold">
+                                R$ {formatBRL(item.realizado)}
+                              </span>
+                            </div>
+                            <div className="flex justify-between items-center text-indigo-300">
+                              <span className="flex items-center gap-1.5">
+                                <span className="w-2.5 h-2.5 rounded-sm bg-indigo-400" />
+                                Previsto (Agenda):
+                              </span>
+                              <span className="font-mono font-semibold">
+                                R$ {formatBRL(item.previsto)}
+                              </span>
+                            </div>
+                            {item.transacoes > 0 && (
+                              <div className="flex justify-between items-center text-amber-300 text-[11px] pt-1.5 border-t border-slate-800">
+                                <span>Ticket Médio:</span>
+                                <span className="font-mono font-semibold">
+                                  R$ {formatBRL(item.ticketMedio)}
+                                </span>
+                              </div>
+                            )}
+                          </div>
+                        </div>
+                      );
+                    }}
+                  />
+                  <Legend
+                    verticalAlign="top"
+                    align="right"
+                    iconType="circle"
+                    iconSize={8}
+                    wrapperStyle={{ paddingBottom: 12, fontSize: 11 }}
+                  />
+                  <Area
+                    type="monotone"
+                    dataKey="consolidado"
+                    name="Faturamento Consolidado (R$)"
+                    stroke="#10b981"
+                    strokeWidth={2.5}
+                    fill="url(#consolidatedRevenueFill)"
+                    dot={{ r: 3, fill: '#10b981', stroke: '#ffffff', strokeWidth: 1.5 }}
+                    activeDot={{ r: 6, fill: '#059669', stroke: '#ffffff', strokeWidth: 2 }}
+                  />
+                  <Area
+                    type="monotone"
+                    dataKey="realizado"
+                    name="Realizado em Caixa (R$)"
+                    stroke="#0f172a"
+                    strokeWidth={2}
+                    fill="url(#realizedRevenueFill)"
+                    dot={false}
+                    activeDot={{ r: 5, fill: '#0f172a', stroke: '#ffffff', strokeWidth: 2 }}
+                  />
+                  <Line
+                    type="monotone"
+                    dataKey="previsto"
+                    name="Previsto na Agenda (R$)"
+                    stroke="#6366f1"
+                    strokeWidth={2}
+                    strokeDasharray="4 4"
+                    dot={false}
+                    activeDot={{ r: 5, fill: '#4f46e5', stroke: '#ffffff', strokeWidth: 2 }}
+                  />
+                </ComposedChart>
+              ) : (
+                <BarChart
+                  data={consolidatedPeriodAnalysis.chartSeries}
+                  margin={{ top: 16, right: 16, left: 0, bottom: 0 }}
+                >
+                  <CartesianGrid strokeDasharray="3 3" vertical={false} stroke="#f1f5f9" />
+                  <XAxis
+                    dataKey="label"
+                    axisLine={{ stroke: '#e2e8f0' }}
+                    tickLine={false}
+                    minTickGap={18}
+                    tick={{ fill: '#64748b', fontSize: 11, fontFamily: 'monospace' }}
+                  />
+                  <YAxis
+                    axisLine={false}
+                    tickLine={false}
+                    tick={{ fill: '#475569', fontSize: 11, fontFamily: 'monospace' }}
+                    tickFormatter={(val) =>
+                      val >= 1000 ? `R$${(val / 1000).toFixed(1)}k` : `R$${val}`
+                    }
+                  />
+                  <Tooltip
+                    content={({ active, payload }) => {
+                      if (!active || !payload || !payload.length) return null;
+                      const item = payload[0].payload;
+                      return (
+                        <div className="bg-slate-900 text-white p-3.5 rounded-xl shadow-xl border border-slate-800 text-xs min-w-[230px]">
+                          <div className="flex items-center justify-between pb-2 mb-2 border-b border-slate-800">
+                            <span className="font-bold text-slate-100">{item.fullLabel}</span>
+                            <span className="text-[10px] font-mono text-slate-400">
+                              {item.transacoes} mov.
+                            </span>
+                          </div>
+                          <div className="space-y-1.5">
+                            <div className="flex justify-between items-center text-emerald-300 font-bold">
+                              <span>Consolidado:</span>
+                              <span className="font-mono text-emerald-400">
+                                R$ {formatBRL(item.consolidado)}
+                              </span>
+                            </div>
+                            <div className="flex justify-between items-center text-slate-200">
+                              <span>Realizado (Caixa):</span>
+                              <span className="font-mono font-semibold">
+                                R$ {formatBRL(item.realizado)}
+                              </span>
+                            </div>
+                            <div className="flex justify-between items-center text-indigo-300">
+                              <span>Previsto (Agenda):</span>
+                              <span className="font-mono font-semibold">
+                                R$ {formatBRL(item.previsto)}
+                              </span>
+                            </div>
+                          </div>
+                        </div>
+                      );
+                    }}
+                  />
+                  <Legend
+                    verticalAlign="top"
+                    align="right"
+                    iconType="circle"
+                    iconSize={8}
+                    wrapperStyle={{ paddingBottom: 12, fontSize: 11 }}
+                  />
+                  <Bar
+                    dataKey="realizado"
+                    name="Realizado em Caixa (R$)"
+                    stackId="revenue"
+                    fill="#10b981"
+                    maxBarSize={38}
+                    radius={[0, 0, 0, 0]}
+                  />
+                  <Bar
+                    dataKey="previsto"
+                    name="Previsto na Agenda (R$)"
+                    stackId="revenue"
+                    fill="#6366f1"
+                    maxBarSize={38}
+                    radius={[6, 6, 0, 0]}
+                  />
+                </BarChart>
+              )}
+            </ResponsiveContainer>
+          </div>
+
+          {!consolidatedPeriodAnalysis.hasData && (
+            <div className="mt-4 p-3.5 rounded-xl bg-slate-50 border border-slate-200 flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-xs text-slate-600">
+              <div className="flex items-center gap-2">
+                <AlertCircle className="w-4 h-4 text-slate-400 shrink-0" />
+                <span>
+                  Ainda não há comandas fechadas ou agendamentos neste intervalo ({consolidatedPeriodAnalysis.rangeLabel}).
+                </span>
+              </div>
+              <button
+                type="button"
+                onClick={() => setActiveTab('comandas')}
+                className="px-3 py-1.5 bg-slate-900 hover:bg-slate-800 text-white rounded-lg text-xs font-semibold cursor-pointer shrink-0 self-start sm:self-auto"
+              >
+                Abrir Comandas / Caixa
+              </button>
+            </div>
+          )}
+        </div>
+
+        {/* Footer */}
+        <div className="px-6 py-3 bg-slate-50 border-t border-slate-100 flex flex-wrap items-center justify-between gap-2 text-xs text-slate-500">
+          <span>
+            Consolidado: comandas fechadas + agendamentos sem duplicidade · {consolidatedPeriodAnalysis.totalTransacoes} movimentações
+          </span>
+          <button
+            type="button"
+            onClick={() => setDashboardView('relatorios')}
+            className="text-indigo-600 hover:text-indigo-800 font-semibold flex items-center gap-1 cursor-pointer"
+          >
+            <span>Explorar Relatórios Detalhados</span>
+            <ArrowUpRight className="w-3.5 h-3.5" />
+          </button>
+        </div>
+      </section>
 
       {/* Dashboard Financeiro: Gráfico de Linha do Faturamento Semanal + Gráfico de Rosca de Distribuição de Pagamentos */}
       <FinancialDashboard

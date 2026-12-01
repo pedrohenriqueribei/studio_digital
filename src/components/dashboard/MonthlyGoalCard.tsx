@@ -19,6 +19,10 @@ import {
 } from 'lucide-react';
 import { useApp } from '../../context/AppContext';
 import { formatCurrency } from '../../utils/availability';
+import { isAppointmentCoveredByClosedComanda } from '../../utils/commissions';
+import { getDaysInMonth, getStudioDateParts, getStudioMonthParts, toStudioDateString } from '../../utils/date';
+import { getComandaCashDate } from '../../utils/financialMetrics';
+import { fromCents, toCents } from '../../utils/money';
 
 interface MonthlyGoalCardProps {
   className?: string;
@@ -31,14 +35,15 @@ export const MonthlyGoalCard: React.FC<MonthlyGoalCardProps> = ({
 }) => {
   const { currentBusiness, updateBusiness, activeComandas, activeAppointments, currentRole } = useApp();
 
-  // Mês e dias de referência
-  const now = new Date();
-  const currentYear = now.getFullYear();
-  const currentMonthIdx = now.getMonth(); // 0 a 11
-  const currentDay = now.getDate();
-  const totalDaysInMonth = new Date(currentYear, currentMonthIdx + 1, 0).getDate();
+  // Mês e dias de referência em America/Sao_Paulo
+  const studioParts = getStudioDateParts();
+  const monthParts = getStudioMonthParts();
+  const currentYear = monthParts.year;
+  const currentMonthIdx = monthParts.monthIndex; // 0 a 11
+  const currentDay = Number(studioParts.day);
+  const totalDaysInMonth = getDaysInMonth(currentYear, monthParts.month);
   const remainingDays = Math.max(0, totalDaysInMonth - currentDay);
-  const monthPrefix = `${currentYear}-${String(currentMonthIdx + 1).padStart(2, '0')}`;
+  const monthPrefix = monthParts.prefix;
 
   const monthNames = [
     'Janeiro', 'Fevereiro', 'Março', 'Abril', 'Maio', 'Junho',
@@ -77,27 +82,25 @@ export const MonthlyGoalCard: React.FC<MonthlyGoalCardProps> = ({
     }
   }, [currentBusiness?.monthlyRevenueGoal]);
 
-  // 1. Faturamento Realizado no Mês
+  // 1. Faturamento Realizado no Mês (regime de caixa em America/Sao_Paulo)
   const realizedRevenue = useMemo(() => {
-    // Primeiro tenta somar comandas fechadas no mês
-    const closedThisMonth = activeComandas.filter((c) => {
-      const dateStr = (c.closedAt || c.createdAt || '').slice(0, 10);
-      return dateStr.startsWith(monthPrefix) && c.status === 'fechada';
+    const allClosedComandas = activeComandas.filter((c) => c.status === 'fechada');
+    const closedThisMonth = allClosedComandas.filter((c) =>
+      getComandaCashDate(c).startsWith(monthPrefix)
+    );
+
+    const comandaCents = closedThisMonth.reduce((acc, c) => acc + Math.max(0, toCents(c.total || 0)), 0);
+
+    // Soma agendamentos pagos avulsos que não pertencem a nenhuma comanda fechada
+    const uncoveredPaidApps = activeAppointments.filter((a) => {
+      if (a.status === 'cancelado') return false;
+      if (a.paymentStatus !== 'pago') return false;
+      if (!toStudioDateString(a.date).startsWith(monthPrefix)) return false;
+      return !isAppointmentCoveredByClosedComanda(a, allClosedComandas);
     });
 
-    const comandaTotal = closedThisMonth.reduce((acc, c) => acc + (c.total || 0), 0);
-    if (comandaTotal > 0) return comandaTotal;
-
-    // Se ainda não houver comandas fechadas no mês, soma agendamentos realizados/concluídos
-    const appsThisMonth = activeAppointments.filter((a) => {
-      return a.date.startsWith(monthPrefix) && (a.status === 'concluido' || a.paymentStatus === 'pago');
-    });
-
-    const appsTotal = appsThisMonth.reduce((acc, a) => acc + (a.price || 0), 0);
-    if (appsTotal > 0) return appsTotal;
-
-    // Se for um estúdio recém-criado sem atendimentos ou comandas, retorna estritamente 0
-    return 0;
+    const appsCents = uncoveredPaidApps.reduce((acc, a) => acc + Math.max(0, toCents(a.price || 0)), 0);
+    return fromCents(comandaCents + appsCents);
   }, [activeComandas, activeAppointments, monthPrefix]);
 
   // 2. Cálculos Comparativos entre Realizado e Esperado

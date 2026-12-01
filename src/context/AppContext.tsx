@@ -25,6 +25,9 @@ import {
   LoyaltyConfig,
   LoyaltyMilestoneNotification,
   LoyaltyNotificationChannel,
+  PaymentMethodType,
+  ComandaPayment,
+  CommissionPayout,
 } from '../types';
 import {
   INITIAL_BUSINESSES,
@@ -48,9 +51,30 @@ import {
   db,
 } from '../firebase';
 import { onAuthStateChanged, User as FirebaseUser } from 'firebase/auth';
-import { collection, onSnapshot, query, where, getDocs } from 'firebase/firestore';
+import {
+  collection,
+  doc,
+  setDoc,
+  onSnapshot,
+  query,
+  where,
+  getDocs,
+  runTransaction,
+} from 'firebase/firestore';
 import { slugify } from '../utils/slugify';
-import { getTodayDateString } from '../utils/date';
+import {
+  getTodayDateString,
+  getCurrentMonthPrefix,
+  getStudioDateTimeString,
+  toStudioDateString,
+} from '../utils/date';
+import {
+  toCents,
+  fromCents,
+  clampCents,
+  calcPercentCents,
+  distributeProportionalCents,
+} from '../utils/money';
 import {
   checkAppointmentConflict,
   AppointmentConflictResult,
@@ -80,6 +104,10 @@ import {
   syncQueueItemToFirestore,
   deleteQueueItemFromFirestore,
   syncLoyaltyNotificationToFirestore,
+  syncCommissionPayoutToFirestore,
+  syncPlanToFirestore,
+  deleteSaasPlanFromFirestore,
+  syncUserAccessProfileToFirestore,
   seedPlansToFirestore,
   createTenantUserInFirebaseAuth,
   createClientUserInFirebaseAuth,
@@ -280,12 +308,33 @@ interface AppContextType {
 
   comandas: Comanda[];
   activeComandas: Comanda[];
+  commissionPayouts: CommissionPayout[];
+  activeCommissionPayouts: CommissionPayout[];
   createOrUpdateComanda: (comanda: Comanda) => void;
   closeComanda: (
     id: string,
-    paymentMethod: 'pix' | 'cartao_credito' | 'cartao_debito' | 'dinheiro',
-    discount?: number
-  ) => void;
+    paymentInput:
+      | PaymentMethodType
+      | Array<{
+          method: PaymentMethodType;
+          amount: number;
+          feePercent?: number;
+          reference?: string;
+        }>,
+    discount?: number,
+    surcharge?: number
+  ) => Promise<{ success: boolean; error?: string; comanda?: Comanda }>;
+  refundClosedComanda: (
+    id: string,
+    reason?: string
+  ) => Promise<{ success: boolean; error?: string }>;
+  settleProfessionalCommissions: (params: {
+    professionalId: string;
+    itemKeys: string[];
+    paymentMethod: PaymentMethodType;
+    reference?: string;
+    notes?: string;
+  }) => Promise<{ success: boolean; error?: string; payout?: CommissionPayout }>;
   cancelComanda: (id: string, reason?: string) => void;
   reopenComanda: (id: string) => void;
 
@@ -521,6 +570,19 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         setStored('superAdminView', false);
       }
     } else if (currentPath.startsWith('/app/gerente')) {
+      const restrictedRole =
+        activeClaims?.role === 'professional' ||
+        activeClaims?.role === 'client' ||
+        currentRole === 'profissional' ||
+        currentRole === 'client';
+      if (restrictedRole && !isSuperAdminAuthenticated && activeClaims?.role !== 'super_admin') {
+        if (activeClaims?.role === 'client' || currentRole === 'client') {
+          navigateTo('/app/cliente');
+        } else {
+          navigateTo('/app/profissional/agenda');
+        }
+        return;
+      }
       setIsSuperAdminViewState(false);
       setStored('superAdminView', false);
       setCurrentRole('gerente');
@@ -591,18 +653,34 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
   const [firebaseUser, setFirebaseUser] = useState<FirebaseUser | null>(null);
   const [isFirebaseConnected] = useState<boolean>(true);
+  const [userAccessSyncKey, setUserAccessSyncKey] = useState<string>('');
+  const [comandasSyncedTenant, setComandasSyncedTenant] = useState<string>('');
+  const lastSyncedAccessKeyRef = React.useRef<string>('');
+  const materializedComandaAppIdsRef = React.useRef<Set<string>>(new Set());
 
   useEffect(() => {
     const unsubscribe = onAuthStateChanged(auth, async (user) => {
       setFirebaseUser(user);
-      if (user) {
-        try {
-          const tokenResult = await user.getIdTokenResult();
-          setIdTokenString(tokenResult.token);
-          const isPedro = user.email?.toLowerCase() === SUPER_ADMIN_CREDENTIALS.email.toLowerCase();
-          const role = (tokenResult.claims?.role as RoleType) || (isPedro ? 'super_admin' : 'tenant_manager');
+      if (!user) {
+        setIdTokenString(null);
+        setUserAccessSyncKey('');
+        lastSyncedAccessKeyRef.current = '';
+        return;
+      }
+
+      try {
+        const tokenResult = await user.getIdTokenResult();
+        setIdTokenString(tokenResult.token);
+        const isPedro = Boolean(
+          user.emailVerified &&
+            user.email?.toLowerCase() === SUPER_ADMIN_CREDENTIALS.email.toLowerCase()
+        );
+        const claimRole = tokenResult.claims?.role as RoleType | undefined;
+
+        if (isPedro || claimRole) {
+          const resolvedRole: RoleType = isPedro ? 'super_admin' : claimRole!;
           const claims: CustomUserClaims = {
-            role,
+            role: resolvedRole,
             tenant_id: (tokenResult.claims?.tenant_id as string) || (currentBusinessId || undefined),
             professional_id: tokenResult.claims?.professional_id as string | undefined,
             email: user.email || undefined,
@@ -611,13 +689,13 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           setActiveClaimsState(claims);
           setStored('userClaims', claims);
 
-          if (isPedro || role === 'super_admin') {
+          if (isPedro || resolvedRole === 'super_admin') {
             setIsSuperAdminAuthenticated(true);
             setStored('superAdminAuth', true);
           }
-        } catch (err) {
-          console.warn('Erro ao ler claims iniciais do Firebase Auth:', err);
         }
+      } catch (err) {
+        console.warn('Erro ao ler claims iniciais do Firebase Auth:', err);
       }
     });
     return () => unsubscribe();
@@ -627,7 +705,9 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     try {
       const res = await signInWithPopup(auth, googleProvider);
       const userEmail = (res.user.email || '').toLowerCase();
-      const isPedro = userEmail === SUPER_ADMIN_CREDENTIALS.email.toLowerCase();
+      const isPedro = Boolean(
+        res.user.emailVerified && userEmail === SUPER_ADMIN_CREDENTIALS.email.toLowerCase()
+      );
 
       if (isPedro) {
         setIsSuperAdminAuthenticated(true);
@@ -651,12 +731,18 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
       // Identifica automaticamente se é Gerente de algum estabelecimento
       const matchedBusiness = businesses.find(
-        (b) => (b.managerEmail || '').toLowerCase() === userEmail
+        (b) =>
+          b.ownerUid === res.user.uid ||
+          (res.user.emailVerified &&
+            ((b.managerEmail || '').toLowerCase() === userEmail ||
+              (b.ownerEmail || '').toLowerCase() === userEmail))
       );
 
       // Identifica automaticamente se é Profissional cadastrado
       const matchedPro = professionals.find(
-        (p) => (p.email || '').toLowerCase() === userEmail
+        (p) =>
+          p.ownerUid === res.user.uid ||
+          (res.user.emailVerified && (p.email || '').toLowerCase() === userEmail)
       );
 
       if (matchedBusiness) {
@@ -709,13 +795,40 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         return true;
       }
 
-      // Identifica se é Cliente cadastrado
+      // Identifica se é Cliente cadastrado (em memória ou consulta direta autorizada no Firestore)
       let matchedClient = clients.find(
-        (c) => (c.email || '').toLowerCase() === userEmail
+        (c) => c.ownerUid === res.user.uid || (c.email || '').toLowerCase() === userEmail
       );
+      if (!matchedClient) {
+        try {
+          const uidSnap = await getDocs(
+            query(collection(db, 'clients'), where('ownerUid', '==', res.user.uid))
+          );
+          if (!uidSnap.empty) {
+            matchedClient = uidSnap.docs[0].data() as Client;
+          } else if (res.user.emailVerified && userEmail) {
+            const emailSnap = await getDocs(
+              query(collection(db, 'clients'), where('email', '==', userEmail))
+            );
+            if (!emailSnap.empty) {
+              matchedClient = emailSnap.docs[0].data() as Client;
+            }
+          }
+        } catch (cliLookupErr) {
+          console.warn('Lookup cliente Google no Firestore:', cliLookupErr);
+        }
+      }
+
       if (matchedClient) {
-        setCurrentClient(matchedClient);
-        setStored('clientUser', matchedClient);
+        const syncedMatchedClient: Client =
+          matchedClient.ownerUid === res.user.uid
+            ? matchedClient
+            : { ...matchedClient, ownerUid: res.user.uid, updatedAt: new Date().toISOString() };
+        if (syncedMatchedClient !== matchedClient) {
+          syncClientToFirestore(syncedMatchedClient).catch(console.warn);
+        }
+        setCurrentClient(syncedMatchedClient);
+        setStored('clientUser', syncedMatchedClient);
         setCurrentRole('client');
         setStored('currentRole', 'client');
         setIsSuperAdminViewState(false);
@@ -723,15 +836,15 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         setStored('superAdminAuth', false);
         setSimulatedClaims({
           role: 'client',
-          client_id: matchedClient.id,
-          tenant_id: matchedClient.businessId,
+          client_id: syncedMatchedClient.id,
+          tenant_id: syncedMatchedClient.businessId,
           email: userEmail,
-          name: res.user.displayName || matchedClient.name,
+          name: res.user.displayName || syncedMatchedClient.name,
           issuedAt: Date.now(),
         });
         addNotification({
           title: 'Cliente Conectado com Google',
-          message: `Bem-vindo(a), ${matchedClient.name}!`,
+          message: `Bem-vindo(a), ${syncedMatchedClient.name}!`,
           type: 'system',
         });
         navigateTo('/app/cliente');
@@ -745,6 +858,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         id: newClientId,
         businessId: firstBiz?.id || '',
         tenant_id: firstBiz?.id || '',
+        ownerUid: res.user.uid,
         name: res.user.displayName || 'Cliente Studio',
         email: userEmail,
         phone: res.user.phoneNumber || '',
@@ -875,6 +989,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const [appointments, setAppointments] = useState<Appointment[]>([]);
   const [clients, setClients] = useState<Client[]>([]);
   const [comandas, setComandas] = useState<Comanda[]>([]);
+  const [commissionPayouts, setCommissionPayouts] = useState<CommissionPayout[]>([]);
   const [notifications, setNotifications] = useState<NotificationItem[]>([]);
   const [loyaltyNotifications, setLoyaltyNotifications] = useState<LoyaltyMilestoneNotification[]>([]);
   const [reviews, setReviews] = useState<Review[]>([]);
@@ -900,20 +1015,13 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const [isPlansModalOpen, setIsPlansModalOpen] = useState(false);
   const [isNewUnitModalOpen, setIsNewUnitModalOpen] = useState(false);
 
-  // Real-time synchronization exclusively with Firebase Firestore collections
+  // 1. Listeners públicos de catálogo e agenda (seguros sem autenticação)
   useEffect(() => {
-    // 0. Limpa quaisquer dados mock ou demonstrativos legados do Firestore
-    purgeAllMockDataFromFirestore().catch((e) => console.warn('Purge mock data warning:', e));
-
-    // 1. Seed plans to Firestore so the database is guaranteed populated
-    seedPlansToFirestore(saasPlans).catch((e) => console.warn('Seed plans warning:', e));
-
-    // 2. Real-time listener for SaaS Plans
     const unsubPlans = onSnapshot(collection(db, 'saasPlans'), (snapshot) => {
       if (!snapshot.empty) {
         const firestorePlans: SaaSPlan[] = [];
-        snapshot.forEach((doc) => {
-          firestorePlans.push(doc.data() as SaaSPlan);
+        snapshot.forEach((docSnap) => {
+          firestorePlans.push(docSnap.data() as SaaSPlan);
         });
         setSaasPlans(firestorePlans);
       }
@@ -921,12 +1029,10 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       console.warn('Firestore saasPlans listener error:', error);
     });
 
-    // 3. Real-time listener for businesses
     const unsubBiz = onSnapshot(collection(db, 'businesses'), (snapshot) => {
       const firestoreBizs: Business[] = [];
-      snapshot.forEach((doc) => {
-        const raw = doc.data() as Business;
-        // Purga qualquer valor residual mock como 18450 herdado de testes anteriores
+      snapshot.forEach((docSnap) => {
+        const raw = docSnap.data() as Business;
         const cleanRevenue = raw.monthlyRevenue === 18450 || typeof raw.monthlyRevenue !== 'number' ? 0 : raw.monthlyRevenue;
         const bizItem: Business = {
           ...raw,
@@ -938,8 +1044,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           totalComandasCount: typeof raw.totalComandasCount === 'number' ? raw.totalComandasCount : 0,
           totalRevenueRealized: typeof raw.totalRevenueRealized === 'number' ? raw.totalRevenueRealized : 0,
         };
-        // Se tinha 18450 gravado no Firestore, autocorrige para 0
-        if (raw.monthlyRevenue === 18450) {
+        if (raw.monthlyRevenue === 18450 && auth.currentUser) {
           syncBusinessToFirestore(bizItem).catch(console.warn);
         }
         firestoreBizs.push(bizItem);
@@ -952,96 +1057,54 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       console.warn('Firestore businesses listener error:', error);
     });
 
-    // 4. Real-time listener for professionals
     const unsubPros = onSnapshot(collection(db, 'professionals'), (snapshot) => {
       const firestorePros: Professional[] = [];
-      snapshot.forEach((doc) => {
-        firestorePros.push(doc.data() as Professional);
+      snapshot.forEach((docSnap) => {
+        firestorePros.push(docSnap.data() as Professional);
       });
       setProfessionals(firestorePros);
     }, (error) => {
       console.warn('Firestore professionals listener error:', error);
     });
 
-    // 5. Real-time listener for services
     const unsubServices = onSnapshot(collection(db, 'services'), (snapshot) => {
       const firestoreServices: Service[] = [];
-      snapshot.forEach((doc) => {
-        firestoreServices.push(doc.data() as Service);
+      snapshot.forEach((docSnap) => {
+        firestoreServices.push(docSnap.data() as Service);
       });
       setServices(firestoreServices);
     }, (error) => {
       console.warn('Firestore services listener error:', error);
     });
 
-    // 6. Real-time listener for appointments
     const unsubApp = onSnapshot(collection(db, 'appointments'), (snapshot) => {
       const firestoreApps: Appointment[] = [];
-      snapshot.forEach((doc) => {
-        firestoreApps.push(doc.data() as Appointment);
+      snapshot.forEach((docSnap) => {
+        firestoreApps.push(docSnap.data() as Appointment);
       });
       setAppointments(firestoreApps);
     }, (error) => {
       console.warn('Firestore appointments listener error:', error);
     });
 
-    // 7. Real-time listener for clients
-    const unsubClients = onSnapshot(collection(db, 'clients'), (snapshot) => {
-      const firestoreClients: Client[] = [];
-      snapshot.forEach((doc) => {
-        firestoreClients.push(doc.data() as Client);
-      });
-      setClients(firestoreClients);
-    }, (error) => {
-      console.warn('Firestore clients listener error:', error);
-    });
-
-    // 8. Real-time listener for comandas
-    const unsubComandas = onSnapshot(collection(db, 'comandas'), (snapshot) => {
-      const firestoreCmds: Comanda[] = [];
-      snapshot.forEach((doc) => {
-        firestoreCmds.push(doc.data() as Comanda);
-      });
-      setComandas(firestoreCmds);
-    }, (error) => {
-      console.warn('Firestore comandas listener error:', error);
-    });
-
-    // 9. Real-time listener for reviews
     const unsubReviews = onSnapshot(collection(db, 'reviews'), (snapshot) => {
       const firestoreReviews: Review[] = [];
-      snapshot.forEach((doc) => {
-        firestoreReviews.push(doc.data() as Review);
+      snapshot.forEach((docSnap) => {
+        firestoreReviews.push(docSnap.data() as Review);
       });
       setReviews(firestoreReviews);
     }, (error) => {
       console.warn('Firestore reviews listener error:', error);
     });
 
-    // 10. Real-time listener for virtual queue
     const unsubQueue = onSnapshot(collection(db, 'virtualQueue'), (snapshot) => {
       const firestoreQueue: VirtualQueueItem[] = [];
-      snapshot.forEach((doc) => {
-        firestoreQueue.push(doc.data() as VirtualQueueItem);
+      snapshot.forEach((docSnap) => {
+        firestoreQueue.push(docSnap.data() as VirtualQueueItem);
       });
       setQueueItems(firestoreQueue);
     }, (error) => {
       console.warn('Firestore virtualQueue listener error:', error);
-    });
-
-    // 11. Real-time listener for loyalty milestone notifications
-    const unsubLoyaltyNotifs = onSnapshot(collection(db, 'notifications'), (snapshot) => {
-      const firestoreNotifs: LoyaltyMilestoneNotification[] = [];
-      snapshot.forEach((docSnap) => {
-        const data = docSnap.data() as LoyaltyMilestoneNotification;
-        if (data && data.id && data.clientId && data.milestonePercent) {
-          firestoreNotifs.push(data);
-        }
-      });
-      firestoreNotifs.sort((a, b) => (b.createdAt || '').localeCompare(a.createdAt || ''));
-      setLoyaltyNotifications(firestoreNotifs);
-    }, (error) => {
-      console.warn('Firestore notifications listener error:', error);
     });
 
     return () => {
@@ -1050,13 +1113,453 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       unsubPros();
       unsubServices();
       unsubApp();
-      unsubClients();
-      unsubComandas();
       unsubReviews();
       unsubQueue();
-      unsubLoyaltyNotifs();
     };
   }, []);
+
+  // 2. Sincroniza o perfil de vínculo RBAC (/users/{uid}) para habilitar queries isoladas por tenant
+  useEffect(() => {
+    if (!firebaseUser) return;
+
+    const uid = firebaseUser.uid;
+    const authEmail = (firebaseUser.email || '').trim().toLowerCase();
+    const isVerified = Boolean(firebaseUser.emailVerified);
+    const isSuperAdmin =
+      activeClaims?.role === 'super_admin' ||
+      (isVerified && authEmail === SUPER_ADMIN_CREDENTIALS.email.toLowerCase());
+
+    let targetProfile: {
+      role: 'super_admin' | 'tenant_manager' | 'professional' | 'client';
+      tenant_id: string;
+      professional_id?: string | null;
+      client_id?: string | null;
+    } | null = null;
+
+    if (isSuperAdmin) {
+      targetProfile = {
+        role: 'super_admin',
+        tenant_id: currentBusinessId || '',
+      };
+    } else {
+      const targetBiz =
+        businesses.find((b) => b.id === (activeClaims?.tenant_id || currentBusinessId)) ||
+        businesses.find(
+          (b) =>
+            b.ownerUid === uid ||
+            (isVerified &&
+              ((b.managerEmail || '').toLowerCase() === authEmail ||
+                (b.ownerEmail || '').toLowerCase() === authEmail))
+        );
+
+      const canManageTargetBiz = Boolean(
+        targetBiz &&
+          (targetBiz.ownerUid === uid ||
+            (isVerified &&
+              ((targetBiz.managerEmail || '').toLowerCase() === authEmail ||
+                (targetBiz.ownerEmail || '').toLowerCase() === authEmail)))
+      );
+
+      if (canManageTargetBiz && targetBiz && currentRole !== 'client') {
+        targetProfile = {
+          role: 'tenant_manager',
+          tenant_id: targetBiz.id,
+        };
+      } else {
+        const matchedPro =
+          professionals.find(
+            (p) =>
+              p.ownerUid === uid ||
+              (isVerified && (p.email || '').toLowerCase() === authEmail)
+          ) ||
+          (activeClaims?.role === 'professional' && activeClaims.professional_id
+            ? professionals.find((p) => p.id === activeClaims.professional_id)
+            : undefined);
+
+        const canBindPro = Boolean(
+          matchedPro &&
+            (matchedPro.ownerUid === uid ||
+              (isVerified && (matchedPro.email || '').toLowerCase() === authEmail))
+        );
+
+        if (canBindPro && matchedPro && currentRole !== 'client') {
+          targetProfile = {
+            role: 'professional',
+            tenant_id: matchedPro.businessId,
+            professional_id: matchedPro.id,
+          };
+        } else if (
+          currentRole === 'client' ||
+          activeClaims?.role === 'client' ||
+          currentClient !== null ||
+          businesses.length > 0
+        ) {
+          const safeTenantId =
+            currentClient?.businessId && businesses.some((b) => b.id === currentClient.businessId)
+              ? currentClient.businessId
+              : currentBusinessId && businesses.some((b) => b.id === currentBusinessId)
+              ? currentBusinessId
+              : '';
+          targetProfile = {
+            role: 'client',
+            tenant_id: safeTenantId,
+            client_id: currentClient?.id || activeClaims?.client_id || null,
+          };
+        }
+      }
+    }
+
+    if (!targetProfile) return;
+    const nextKey = `${uid}:${targetProfile.role}:${targetProfile.tenant_id}:${targetProfile.professional_id || ''}:${targetProfile.client_id || ''}`;
+    if (lastSyncedAccessKeyRef.current === nextKey) return;
+    lastSyncedAccessKeyRef.current = nextKey;
+
+    syncUserAccessProfileToFirestore({
+      uid,
+      email: firebaseUser.email,
+      role: targetProfile.role,
+      tenant_id: targetProfile.tenant_id,
+      professional_id: targetProfile.professional_id,
+      client_id: targetProfile.client_id,
+    }).then((ok) => {
+      if (ok) {
+        setUserAccessSyncKey(nextKey);
+      } else if (lastSyncedAccessKeyRef.current === nextKey) {
+        lastSyncedAccessKeyRef.current = '';
+      }
+    });
+  }, [
+    firebaseUser,
+    activeClaims?.role,
+    activeClaims?.tenant_id,
+    activeClaims?.professional_id,
+    activeClaims?.client_id,
+    currentBusinessId,
+    currentRole,
+    currentClient?.id,
+    currentClient?.businessId,
+    businesses,
+    professionals,
+  ]);
+
+  // 3. Listeners protegidos (PII e Financeiro) isolados por papel e tenant_id
+  useEffect(() => {
+    if (!firebaseUser) {
+      setClients([]);
+      setComandas([]);
+      setCommissionPayouts([]);
+      setLoyaltyNotifications([]);
+      setComandasSyncedTenant('');
+      return;
+    }
+
+    const authEmail = (firebaseUser.email || '').trim().toLowerCase();
+    const isSuperAdmin =
+      activeClaims?.role === 'super_admin' ||
+      Boolean(
+        firebaseUser.emailVerified &&
+          authEmail === SUPER_ADMIN_CREDENTIALS.email.toLowerCase()
+      );
+
+    if (isSuperAdmin) {
+      seedPlansToFirestore(saasPlans).catch((e) => console.warn('Seed plans warning:', e));
+
+      const unsubClients = onSnapshot(collection(db, 'clients'), (snapshot) => {
+        const list: Client[] = [];
+        snapshot.forEach((docSnap) => list.push(docSnap.data() as Client));
+        setClients(list);
+      }, (error) => {
+        console.warn('Firestore clients listener error:', error);
+      });
+
+      const unsubComandas = onSnapshot(collection(db, 'comandas'), (snapshot) => {
+        const list: Comanda[] = [];
+        snapshot.forEach((docSnap) => list.push(docSnap.data() as Comanda));
+        setComandas(list);
+      }, (error) => {
+        console.warn('Firestore comandas listener error:', error);
+      });
+
+      const unsubLoyaltyNotifs = onSnapshot(collection(db, 'notifications'), (snapshot) => {
+        const list: LoyaltyMilestoneNotification[] = [];
+        snapshot.forEach((docSnap) => {
+          const data = docSnap.data() as LoyaltyMilestoneNotification;
+          if (data && data.id && data.clientId && data.milestonePercent) {
+            list.push(data);
+          }
+        });
+        list.sort((a, b) => (b.createdAt || '').localeCompare(a.createdAt || ''));
+        setLoyaltyNotifications(list);
+      }, (error) => {
+        console.warn('Firestore notifications listener error:', error);
+      });
+
+      const unsubPayouts = onSnapshot(collection(db, 'commissionPayouts'), (snapshot) => {
+        const list: CommissionPayout[] = [];
+        snapshot.forEach((docSnap) => list.push(docSnap.data() as CommissionPayout));
+        list.sort((a, b) => (b.paidAt || '').localeCompare(a.paidAt || ''));
+        setCommissionPayouts(list);
+      }, (error) => {
+        console.warn('Firestore commissionPayouts listener error:', error);
+      });
+
+      return () => {
+        unsubClients();
+        unsubComandas();
+        unsubLoyaltyNotifs();
+        unsubPayouts();
+      };
+    }
+
+    const syncedParts = userAccessSyncKey.startsWith(`${firebaseUser.uid}:`)
+      ? userAccessSyncKey.split(':')
+      : [];
+    const syncedRole = syncedParts[1] || '';
+    const syncedTenantId = syncedParts[2] || '';
+    const syncedProId = syncedParts[3] || '';
+
+    const effectiveRole =
+      activeClaims?.role ||
+      syncedRole ||
+      (currentRole === 'client'
+        ? 'client'
+        : currentRole === 'profissional'
+        ? 'professional'
+        : 'tenant_manager');
+
+    if (effectiveRole === 'client') {
+      setComandas([]);
+      setCommissionPayouts([]);
+
+      const clientsQuery =
+        firebaseUser.emailVerified && authEmail
+          ? query(collection(db, 'clients'), where('email', '==', authEmail))
+          : query(collection(db, 'clients'), where('ownerUid', '==', firebaseUser.uid));
+
+      const notifsQuery =
+        firebaseUser.emailVerified && authEmail
+          ? query(collection(db, 'notifications'), where('clientEmail', '==', authEmail))
+          : query(collection(db, 'notifications'), where('clientUid', '==', firebaseUser.uid));
+
+      const unsubClients = onSnapshot(clientsQuery, (snapshot) => {
+        const list: Client[] = [];
+        snapshot.forEach((docSnap) => list.push(docSnap.data() as Client));
+        setClients(list);
+      }, (error) => {
+        console.warn('Firestore client-self listener error:', error);
+      });
+
+      const unsubLoyaltyNotifs = onSnapshot(notifsQuery, (snapshot) => {
+        const list: LoyaltyMilestoneNotification[] = [];
+        snapshot.forEach((docSnap) => {
+          const data = docSnap.data() as LoyaltyMilestoneNotification;
+          if (data && data.id && data.clientId && data.milestonePercent) {
+            list.push(data);
+          }
+        });
+        list.sort((a, b) => (b.createdAt || '').localeCompare(a.createdAt || ''));
+        setLoyaltyNotifications(list);
+      }, (error) => {
+        console.warn('Firestore client notifications listener error:', error);
+      });
+
+      return () => {
+        unsubClients();
+        unsubLoyaltyNotifs();
+      };
+    }
+
+    const effectiveTenantId = activeClaims?.tenant_id || syncedTenantId || currentBusinessId;
+    const isTenantAuthorized = Boolean(
+      effectiveTenantId &&
+        (activeClaims?.tenant_id === effectiveTenantId ||
+          (syncedTenantId === effectiveTenantId &&
+            (syncedRole === 'tenant_manager' || syncedRole === 'professional')))
+    );
+
+    if (!isTenantAuthorized) {
+      return;
+    }
+
+    const unsubClients = onSnapshot(
+      query(collection(db, 'clients'), where('businessId', '==', effectiveTenantId)),
+      (snapshot) => {
+        const list: Client[] = [];
+        snapshot.forEach((docSnap) => list.push(docSnap.data() as Client));
+        setClients(list);
+      },
+      (error) => {
+        console.warn('Firestore clients listener error:', error);
+      }
+    );
+
+    const unsubComandas = onSnapshot(
+      query(collection(db, 'comandas'), where('businessId', '==', effectiveTenantId)),
+      (snapshot) => {
+        const list: Comanda[] = [];
+        snapshot.forEach((docSnap) => list.push(docSnap.data() as Comanda));
+        setComandas(list);
+        setComandasSyncedTenant(effectiveTenantId);
+      },
+      (error) => {
+        console.warn('Firestore comandas listener error:', error);
+      }
+    );
+
+    const unsubLoyaltyNotifs = onSnapshot(
+      query(collection(db, 'notifications'), where('businessId', '==', effectiveTenantId)),
+      (snapshot) => {
+        const list: LoyaltyMilestoneNotification[] = [];
+        snapshot.forEach((docSnap) => {
+          const data = docSnap.data() as LoyaltyMilestoneNotification;
+          if (data && data.id && data.clientId && data.milestonePercent) {
+            list.push(data);
+          }
+        });
+        list.sort((a, b) => (b.createdAt || '').localeCompare(a.createdAt || ''));
+        setLoyaltyNotifications(list);
+      },
+      (error) => {
+        console.warn('Firestore notifications listener error:', error);
+      }
+    );
+
+    let unsubPayouts = () => {};
+    const effectiveProId = activeClaims?.professional_id || syncedProId;
+    if (effectiveRole === 'professional') {
+      if (effectiveProId) {
+        unsubPayouts = onSnapshot(
+          query(
+            collection(db, 'commissionPayouts'),
+            where('businessId', '==', effectiveTenantId),
+            where('professionalId', '==', effectiveProId)
+          ),
+          (snapshot) => {
+            const list: CommissionPayout[] = [];
+            snapshot.forEach((docSnap) => list.push(docSnap.data() as CommissionPayout));
+            list.sort((a, b) => (b.paidAt || '').localeCompare(a.paidAt || ''));
+            setCommissionPayouts(list);
+          },
+          (error) => {
+            console.warn('Firestore commissionPayouts listener error:', error);
+          }
+        );
+      } else {
+        setCommissionPayouts([]);
+      }
+    } else {
+      unsubPayouts = onSnapshot(
+        query(collection(db, 'commissionPayouts'), where('businessId', '==', effectiveTenantId)),
+        (snapshot) => {
+          const list: CommissionPayout[] = [];
+          snapshot.forEach((docSnap) => list.push(docSnap.data() as CommissionPayout));
+          list.sort((a, b) => (b.paidAt || '').localeCompare(a.paidAt || ''));
+          setCommissionPayouts(list);
+        },
+        (error) => {
+          console.warn('Firestore commissionPayouts listener error:', error);
+        }
+      );
+    }
+
+    return () => {
+      unsubClients();
+      unsubComandas();
+      unsubLoyaltyNotifs();
+      unsubPayouts();
+    };
+  }, [
+    firebaseUser,
+    isSuperAdminAuthenticated,
+    activeClaims?.role,
+    activeClaims?.tenant_id,
+    activeClaims?.professional_id,
+    currentBusinessId,
+    currentRole,
+    userAccessSyncKey,
+  ]);
+
+  // 4. Materializa comandas abertas de agendamentos públicos (/p/:slug) assim que a equipe autenticada carregar o tenant
+  useEffect(() => {
+    if (!firebaseUser || !comandasSyncedTenant) return;
+    const tenantApps = appointments.filter(
+      (a) =>
+        a.businessId === comandasSyncedTenant &&
+        a.status !== 'cancelado' &&
+        a.paymentStatus !== 'pago' &&
+        Boolean(a.comandaId)
+    );
+    if (tenantApps.length === 0) return;
+
+    const missingApps = tenantApps.filter((a) => {
+      if (materializedComandaAppIdsRef.current.has(a.id)) return false;
+      return !comandas.some(
+        (c) =>
+          c.id === a.comandaId ||
+          c.appointmentId === a.id ||
+          (c.appointmentIds && c.appointmentIds.includes(a.id))
+      );
+    });
+
+    missingApps.forEach((app) => {
+      materializedComandaAppIdsRef.current.add(app.id);
+      const comandaId = app.comandaId || `cmd_${Date.now()}`;
+      const priceCents = toCents(app.price);
+      const commPct = resolveItemCommissionPercentage(
+        {
+          id: 'tmp',
+          name: app.serviceName,
+          type: 'servico',
+          price: app.price,
+          quantity: 1,
+          serviceId: app.serviceId,
+          professionalId: app.professionalId,
+        },
+        services,
+        professionals,
+        app.professionalId
+      );
+      const proName =
+        app.professionalName ||
+        professionals.find((p) => p.id === app.professionalId)?.name ||
+        'Profissional';
+
+      const newComanda: Comanda = {
+        id: comandaId,
+        businessId: app.businessId,
+        tenant_id: app.businessId,
+        appointmentId: app.id,
+        appointmentIds: [app.id],
+        ...(app.clientUid ? { clientUid: app.clientUid } : {}),
+        clientName: app.clientName,
+        clientPhone: app.clientPhone || '',
+        professionalId: app.professionalId,
+        professionalName: proName,
+        professionalIds: [app.professionalId],
+        items: [
+          {
+            id: `item_${app.id}`,
+            name: app.serviceName,
+            type: 'servico',
+            price: fromCents(priceCents),
+            quantity: 1,
+            serviceId: app.serviceId,
+            professionalId: app.professionalId,
+            professionalName: proName,
+            commissionPercentage: commPct,
+            commissionValue: fromCents(calcPercentCents(priceCents, commPct)),
+            appointmentId: app.id,
+          },
+        ],
+        subtotal: fromCents(priceCents),
+        discount: 0,
+        total: fromCents(priceCents),
+        status: 'aberta',
+        createdAt: `${app.date} ${app.startTime}`,
+      };
+      syncComandaToFirestore(newComanda).catch(console.warn);
+    });
+  }, [firebaseUser, comandasSyncedTenant, appointments, comandas, services, professionals]);
 
   const currentBusiness: Business | null =
     businesses.find((b) => b.id === currentBusinessId) || businesses[0] || null;
@@ -1127,26 +1630,27 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     const bizPros = professionals.filter((p) => p.businessId === currentBusiness.id);
     const bizComandas = comandas.filter((c) => c.businessId === currentBusiness.id);
     const bizAppointments = appointments.filter((a) => a.businessId === currentBusiness.id);
-    const monthPrefix = new Date().toISOString().slice(0, 7);
+    const bizServices = services.filter((s) => s.businessId === currentBusiness.id);
+    const monthPrefix = getCurrentMonthPrefix();
 
     return bizPros.map((pro) => {
       const live = computeProfessionalMonthMetrics(
         pro.id,
         bizComandas,
         bizAppointments,
-        services,
+        bizServices,
         bizPros,
         monthPrefix
       );
       return {
         ...pro,
-        totalEarningsMonth: Math.round(live.commissionEarnings * 100) / 100,
+        totalEarningsMonth: fromCents(toCents(live.commissionEarnings)),
         appointmentsCountMonth: live.appointmentsCount,
       };
     });
   }, [currentBusiness, professionals, comandas, appointments, services]);
 
-  // Current logged in professional representation based on role
+  // Current logged in professional representation based on claims, email, and role
   const [currentProId, setCurrentProId] = useState<string>('');
 
   useEffect(() => {
@@ -1154,15 +1658,27 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       setCurrentProId('');
       return;
     }
-    const matching = activeProfessionals.find((p) => p.role === currentRole);
-    if (matching) {
-      setCurrentProId(matching.id);
-    } else if (activeProfessionals.length > 0) {
-      setCurrentProId(activeProfessionals[0].id);
-    } else {
-      setCurrentProId('');
-    }
-  }, [currentBusiness?.id, currentRole, activeProfessionals.length]);
+    const claimProId = activeClaims?.professional_id;
+    const authEmail = (activeClaims?.email || firebaseUser?.email || '').trim().toLowerCase();
+
+    const byClaimId = claimProId
+      ? activeProfessionals.find((p) => p.id === claimProId)
+      : undefined;
+    const byEmail = authEmail
+      ? activeProfessionals.find((p) => (p.email || '').trim().toLowerCase() === authEmail)
+      : undefined;
+    const byRole = activeProfessionals.find((p) => p.role === currentRole);
+
+    const resolved = byClaimId || byEmail || byRole || activeProfessionals[0];
+    setCurrentProId(resolved ? resolved.id : '');
+  }, [
+    currentBusiness?.id,
+    currentRole,
+    activeClaims?.professional_id,
+    activeClaims?.email,
+    firebaseUser?.email,
+    activeProfessionals,
+  ]);
 
   const currentProfessional =
     activeProfessionals.find((p) => p.id === currentProId) ||
@@ -1180,6 +1696,9 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     : [];
   const activeComandas = currentBusiness
     ? comandas.filter((c) => c.businessId === currentBusiness.id)
+    : [];
+  const activeCommissionPayouts = currentBusiness
+    ? commissionPayouts.filter((p) => p.businessId === currentBusiness.id)
     : [];
   const activeQueueItems = currentBusiness
     ? queueItems.filter((q) => q.businessId === currentBusiness.id)
@@ -1203,7 +1722,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     newBiz: Omit<Business, 'id' | 'status' | 'createdAt'>
   ): Promise<Business> => {
     const id = `biz_${Date.now()}`;
-    const today = new Date().toISOString().split('T')[0];
+    const today = getTodayDateString();
     const mgrEmail = (newBiz.managerEmail || `gerente@${newBiz.name.toLowerCase().replace(/\s+/g, '')}.com`).trim().toLowerCase();
     const mgrPass = (newBiz.managerPassword || 'gerente123').trim();
     const mgrName = (newBiz.managerName || `Gestor(a) - ${newBiz.name}`).trim();
@@ -1223,10 +1742,29 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       mgrName
     ).trim();
 
+    const keepCurrentSession =
+      isSuperAdminAuthenticated || activeClaims?.role === 'super_admin';
+
+    // 1. Create or ensure manager user in Firebase Authentication first so ownerUid is available
+    let resolvedOwnerUid = firebaseUser?.uid;
+    try {
+      const authRes = await createTenantUserInFirebaseAuth(mgrEmail, mgrPass, {
+        keepCurrentSession,
+      });
+      if (authRes.user?.uid) {
+        resolvedOwnerUid = authRes.user.uid;
+      } else if (!keepCurrentSession && auth.currentUser?.uid) {
+        resolvedOwnerUid = auth.currentUser.uid;
+      }
+    } catch (authErr) {
+      console.warn('Firebase Auth user creation notice:', authErr);
+    }
+
     const created: Business = {
       ...newBiz,
       id,
       tenant_id: id,
+      ownerUid: resolvedOwnerUid || undefined,
       name: newBiz.name.trim(),
       tradeName: (newBiz.tradeName || newBiz.name).trim(),
       type: newBiz.type,
@@ -1263,9 +1801,6 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       managerPassword: mgrPass,
     };
 
-    // 1. Purga e zera quaisquer subcoleções residuais no Firestore para este tenant_id
-    await resetTenantDataToZero(id);
-
     // 2. Limpa dados residuais em localStorage para o novo tenant
     if (typeof window !== 'undefined') {
       try {
@@ -1279,21 +1814,25 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       }
     }
 
-    // 3. Create or ensure user in Firebase Authentication
-    try {
-      await createTenantUserInFirebaseAuth(mgrEmail, mgrPass);
-    } catch (authErr) {
-      console.warn('Firebase Auth user creation notice:', authErr);
-    }
-
-    // 4. Persist Business to Firestore with monthly revenue starting at R$ 0,00
+    // 3. Persist Business to Firestore with monthly revenue starting at R$ 0,00
     await syncBusinessToFirestore(created);
+
+    // 4. Vincula /users/{uid} imediatamente quando o próprio gestor criou a conta
+    if (!keepCurrentSession && resolvedOwnerUid) {
+      await syncUserAccessProfileToFirestore({
+        uid: resolvedOwnerUid,
+        email: mgrEmail,
+        role: 'tenant_manager',
+        tenant_id: id,
+      });
+    }
 
     // 5. Cadastra o gestor responsável como primeiro usuário administrativo do negócio (dados zerados)
     const defaultOwner: Professional = {
       id: `pro_${Date.now()}`,
       businessId: id,
       tenant_id: id,
+      ownerUid: resolvedOwnerUid || undefined,
       name: mgrName,
       slug: slugify(`gestor-${newBiz.name}`),
       email: mgrEmail,
@@ -1374,6 +1913,9 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       prev.map((b) => (b.id === businessId ? { ...b, planId } : b))
     );
     const target = businesses.find((b) => b.id === businessId);
+    if (target) {
+      syncBusinessToFirestore({ ...target, planId }).catch((e) => console.warn('Firestore update plan:', e));
+    }
     addNotification({
       title: 'Plano do Tenant atualizado',
       message: `${target?.tradeName || 'Tenant'} migrado para o plano ${planId.toUpperCase()}.`,
@@ -1388,6 +1930,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     setServices((prev) => prev.filter((s) => s.businessId !== businessId));
     setAppointments((prev) => prev.filter((a) => a.businessId !== businessId));
     setComandas((prev) => prev.filter((c) => c.businessId !== businessId));
+    setCommissionPayouts((prev) => prev.filter((p) => p.businessId !== businessId));
     setClients((prev) => prev.filter((c) => c.businessId !== businessId));
 
     // Delete from Firestore
@@ -1491,6 +2034,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     setClients((prev) => prev.filter((c) => c.businessId !== currentBusinessId));
     setAppointments((prev) => prev.filter((a) => a.businessId !== currentBusinessId));
     setComandas((prev) => prev.filter((c) => c.businessId !== currentBusinessId));
+    setCommissionPayouts((prev) => prev.filter((p) => p.businessId !== currentBusinessId));
     addNotification({
       title: 'Dados do Estabelecimento Zerados',
       message: `Clientes, agendamentos e comandas deste espaço foram completamente zerados.`,
@@ -1503,6 +2047,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     const id = `plan_${Date.now()}`;
     const newPlan: SaaSPlan = { ...plan, id, active: true };
     setSaasPlans((prev) => [...prev, newPlan]);
+    syncPlanToFirestore(newPlan).catch(console.warn);
     addNotification({
       title: 'Novo Plano SaaS criado',
       message: `Plano ${plan.name} cadastrado com valor de R$ ${plan.priceMonthly.toLocaleString('pt-BR', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}/mês.`,
@@ -1513,6 +2058,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
   const updateSaasPlan = (plan: SaaSPlan) => {
     setSaasPlans((prev) => prev.map((p) => (p.id === plan.id ? plan : p)));
+    syncPlanToFirestore(plan).catch(console.warn);
     addNotification({
       title: 'Plano SaaS atualizado',
       message: `Valores e limites do plano ${plan.name} foram atualizados.`,
@@ -1522,6 +2068,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
   const deleteSaasPlan = (planId: string) => {
     setSaasPlans((prev) => prev.filter((p) => p.id !== planId));
+    deleteSaasPlanFromFirestore(planId).catch(console.warn);
     addNotification({
       title: 'Plano SaaS removido',
       message: `O plano foi desativado da plataforma.`,
@@ -1629,9 +2176,9 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       }
     }
 
-    // 4.5 Direct Firestore query fallback for clients
+    // 4.5 Direct Firestore query fallback for clients (somente se autenticado no Firebase)
     let matchedClient = clients.find((c) => (c.email || '').toLowerCase() === cleanEmail);
-    if (!matchedClient) {
+    if (!matchedClient && (fbAuthSucceeded || auth.currentUser)) {
       try {
         const qCli = query(collection(db, 'clients'), where('email', '==', cleanEmail));
         const snapCli = await getDocs(qCli);
@@ -1980,19 +2527,21 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       return { success: false, error: 'Este endereço de e-mail já está cadastrado no sistema.' };
     }
 
-    try {
-      const q = query(collection(db, 'clients'), where('email', '==', email));
-      const snap = await getDocs(q);
-      if (!snap.empty) {
-        const docMatchesAnother = snap.docs.some(
-          (d) => !data.existingClientId || d.id !== data.existingClientId
-        );
-        if (docMatchesAnother) {
-          return { success: false, error: 'Este endereço de e-mail já está cadastrado no sistema.' };
+    if (!data.existingClientId && auth.currentUser) {
+      try {
+        const q = query(collection(db, 'clients'), where('email', '==', email));
+        const snap = await getDocs(q);
+        if (!snap.empty) {
+          const docMatchesAnother = snap.docs.some(
+            (d) => !data.existingClientId || d.id !== data.existingClientId
+          );
+          if (docMatchesAnother) {
+            return { success: false, error: 'Este endereço de e-mail já está cadastrado no sistema.' };
+          }
         }
+      } catch (e) {
+        console.warn('Verificação de e-mail único no Firestore:', e);
       }
-    } catch (e) {
-      console.warn('Verificação de e-mail único no Firestore:', e);
     }
 
     // Validação de unicidade de telefone antes de cadastrar novo cliente
@@ -2007,8 +2556,15 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     }
 
     // 1. Criar no Firebase Auth
+    let createdAuthUid = auth.currentUser?.uid;
     try {
-      await createClientUserInFirebaseAuth(email, password, name, data.photoURL);
+      const authRes = await createClientUserInFirebaseAuth(email, password, name, data.photoURL);
+      if (!authRes.success && authRes.error) {
+        return { success: false, error: authRes.error };
+      }
+      if (authRes.user?.uid) {
+        createdAuthUid = authRes.user.uid;
+      }
     } catch (authErr: any) {
       console.warn('Firebase Auth client creation note:', authErr);
       if (authErr?.code === 'auth/email-already-in-use') {
@@ -2031,6 +2587,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       id: clientIdToUse,
       businessId: targetBizId,
       tenant_id: targetBizId,
+      ownerUid: createdAuthUid || existingClient?.ownerUid,
       name,
       email,
       phone,
@@ -2048,7 +2605,16 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       profileStatus: 'Completo',
     };
 
-    // 2. Persistir no Firestore
+    // 2. Persistir no Firestore e vincular /users/{uid}
+    if (createdAuthUid) {
+      await syncUserAccessProfileToFirestore({
+        uid: createdAuthUid,
+        email,
+        role: 'client',
+        tenant_id: targetBizId,
+        client_id: clientIdToUse,
+      });
+    }
     await syncClientToFirestore(newClient);
 
     // 3. Atualizar estado local
@@ -2253,6 +2819,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
     const appointmentId = `app_${Date.now()}`;
     const comandaId = `cmd_${Date.now()}`;
+    const resolvedClientUid = auth.currentUser?.uid || currentClient.ownerUid || undefined;
     const newAppointment: Appointment = {
       id: appointmentId,
       businessId: data.businessId,
@@ -2262,6 +2829,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       professionalId: professional.id,
       professionalName: professional.name,
       clientId: currentClient.id,
+      clientUid: resolvedClientUid,
       clientName: currentClient.name,
       clientPhone: currentClient.phone,
       clientEmail: currentClient.email,
@@ -2297,8 +2865,10 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     const newComanda: Comanda = {
       id: comandaId,
       businessId: data.businessId,
+      tenant_id: data.businessId,
       appointmentId,
       appointmentIds: [appointmentId],
+      clientUid: resolvedClientUid,
       clientName: currentClient.name,
       clientPhone: currentClient.phone,
       professionalId: professional.id,
@@ -2399,6 +2969,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       businessId: targetApp.businessId,
       tenant_id: targetApp.tenant_id || targetApp.businessId,
       clientId: currentClient.id,
+      clientUid: auth.currentUser?.uid || currentClient.ownerUid || undefined,
       clientName: currentClient.name,
       clientAvatar: currentClient.photoURL,
       professionalId: targetApp.professionalId,
@@ -2491,14 +3062,6 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       professionals.find((p) => p.id === app.professionalId)?.name ||
       'Profissional';
 
-    const newAppointment: Appointment = {
-      ...app,
-      id,
-      professionalName: proName,
-      comandaId,
-    };
-    setAppointments((prev) => [newAppointment, ...prev]);
-
     const commPct = resolveItemCommissionPercentage(
       {
         id: 'tmp',
@@ -2514,9 +3077,20 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       app.professionalId
     );
 
+    const newAppointment: Appointment = {
+      ...app,
+      id,
+      professionalName: proName,
+      comandaId,
+      commissionPercentage: commPct,
+    };
+    setAppointments((prev) => [newAppointment, ...prev]);
+
+    const itemPriceCents = toCents(app.price);
     const newComanda: Comanda = {
       id: comandaId,
       businessId: app.businessId,
+      tenant_id: app.businessId,
       appointmentId: id,
       appointmentIds: [id],
       clientName: app.clientName,
@@ -2529,19 +3103,19 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           id: `item_${ts}`,
           name: app.serviceName,
           type: 'servico',
-          price: app.price,
+          price: fromCents(itemPriceCents),
           quantity: 1,
           serviceId: app.serviceId,
           professionalId: app.professionalId,
           professionalName: proName,
           commissionPercentage: commPct,
-          commissionValue: (app.price * commPct) / 100,
+          commissionValue: fromCents(calcPercentCents(itemPriceCents, commPct)),
           appointmentId: id,
         },
       ],
-      subtotal: app.price,
+      subtotal: fromCents(itemPriceCents),
       discount: 0,
-      total: app.price,
+      total: fromCents(itemPriceCents),
       status: 'aberta',
       createdAt: `${app.date} ${app.startTime}`,
     };
@@ -2559,16 +3133,18 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       )
     );
 
-    // Sync to Firestore
+    // Sync to Firestore (comandas e clients exigem usuário autenticado)
     syncAppointmentToFirestore(newAppointment).catch((e) => console.warn('Sync app:', e));
-    syncComandaToFirestore(newComanda).catch((e) => console.warn('Sync cmd:', e));
-    const targetCli = clients.find((c) => c.id === app.clientId);
-    if (targetCli) {
-      syncClientToFirestore({
-        ...targetCli,
-        totalVisits: targetCli.totalVisits + 1,
-        lastVisit: app.date,
-      }).catch((e) => console.warn('Sync cli:', e));
+    if (auth.currentUser) {
+      syncComandaToFirestore(newComanda).catch((e) => console.warn('Sync cmd:', e));
+      const targetCli = clients.find((c) => c.id === app.clientId);
+      if (targetCli) {
+        syncClientToFirestore({
+          ...targetCli,
+          totalVisits: targetCli.totalVisits + 1,
+          lastVisit: app.date,
+        }).catch((e) => console.warn('Sync cli:', e));
+      }
     }
 
     addNotification({
@@ -2686,10 +3262,26 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
     const createdAppointments: Appointment[] = [];
     const comandaItems: ComandaItem[] = [];
-    let subtotal = 0;
+    let subtotalCents = 0;
 
     resolvedSteps.forEach((step, idx) => {
       const appId = `app_${ts}_${idx}`;
+      const commPct = resolveItemCommissionPercentage(
+        {
+          id: `item_${ts}_${idx}`,
+          name: step.service.name,
+          type: 'servico',
+          price: step.service.price,
+          quantity: 1,
+          serviceId: step.service.id,
+          professionalId: step.professional.id,
+        },
+        services,
+        professionals,
+        step.professional.id
+      );
+      const priceCents = toCents(step.service.price);
+
       const newApp: Appointment = {
         id: appId,
         businessId: data.businessId,
@@ -2707,7 +3299,8 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         startTime: step.startTime,
         endTime: step.endTime,
         status: data.status || 'confirmado',
-        price: step.service.price,
+        price: fromCents(priceCents),
+        commissionPercentage: commPct,
         paymentStatus: 'pendente',
         notes: data.notes?.trim() || undefined,
         comandaId,
@@ -2722,40 +3315,26 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
       createdAppointments.push(newApp);
 
-      const commPct = resolveItemCommissionPercentage(
-        {
-          id: `item_${ts}_${idx}`,
-          name: step.service.name,
-          type: 'servico',
-          price: step.service.price,
-          quantity: 1,
-          serviceId: step.service.id,
-          professionalId: step.professional.id,
-        },
-        services,
-        professionals,
-        step.professional.id
-      );
-
       comandaItems.push({
         id: `item_${ts}_${idx}`,
         name: step.service.name,
         type: 'servico',
-        price: step.service.price,
+        price: fromCents(priceCents),
         quantity: 1,
         serviceId: step.service.id,
         professionalId: step.professional.id,
         professionalName: step.professional.name,
         commissionPercentage: commPct,
-        commissionValue: (step.service.price * commPct) / 100,
+        commissionValue: fromCents(calcPercentCents(priceCents, commPct)),
         appointmentId: appId,
       });
 
-      subtotal += step.service.price;
+      subtotalCents += priceCents;
     });
 
     const uniqueProIds = Array.from(new Set(resolvedSteps.map((s) => s.professional.id)));
     const uniqueProNames = Array.from(new Set(resolvedSteps.map((s) => s.professional.name)));
+    const subtotal = fromCents(subtotalCents);
 
     const newComanda: Comanda = {
       id: comandaId,
@@ -2792,18 +3371,20 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       )
     );
 
-    // Sync to Firestore
+    // Sync to Firestore (comandas e clients exigem usuário autenticado)
     createdAppointments.forEach((appItem) => {
       syncAppointmentToFirestore(appItem).catch((e) => console.warn('Sync app:', e));
     });
-    syncComandaToFirestore(newComanda).catch((e) => console.warn('Sync cmd:', e));
-    const targetCli = clients.find((c) => c.id === data.clientId);
-    if (targetCli) {
-      syncClientToFirestore({
-        ...targetCli,
-        totalVisits: targetCli.totalVisits + 1,
-        lastVisit: data.date,
-      }).catch((e) => console.warn('Sync cli:', e));
+    if (auth.currentUser) {
+      syncComandaToFirestore(newComanda).catch((e) => console.warn('Sync cmd:', e));
+      const targetCli = clients.find((c) => c.id === data.clientId);
+      if (targetCli) {
+        syncClientToFirestore({
+          ...targetCli,
+          totalVisits: targetCli.totalVisits + 1,
+          lastVisit: data.date,
+        }).catch((e) => console.warn('Sync cli:', e));
+      }
     }
 
     addNotification({
@@ -2848,9 +3429,19 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
             c.id === targetApp?.comandaId ||
             c.appointmentId === id ||
             (c.appointmentIds && c.appointmentIds.includes(id));
-          return matchesApp && c.status === 'aberta'
-            ? { ...c, total: Math.max(0, c.subtotal - (c.discount || 0)) }
-            : c;
+          if (!matchesApp || c.status !== 'aberta') return c;
+          const subtotalCents = toCents(c.subtotal);
+          const discountCents = clampCents(toCents(c.discount || 0), 0, subtotalCents);
+          const surchargeCents = Math.max(0, toCents(c.surcharge || 0));
+          const updatedCmd: Comanda = {
+            ...c,
+            discount: fromCents(discountCents),
+            total: fromCents(subtotalCents - discountCents + surchargeCents),
+          };
+          if (auth.currentUser) {
+            syncComandaToFirestore(updatedCmd).catch(console.warn);
+          }
+          return updatedCmd;
         })
       );
 
@@ -2895,23 +3486,31 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
               c.clientPhone &&
               c.clientPhone === targetApp.clientPhone &&
               c.businessId === targetApp.businessId &&
-              c.createdAt.startsWith(targetApp.date));
+              toStudioDateString(c.createdAt) === toStudioDateString(targetApp.date));
 
           if (matchesApp && c.status === 'aberta') {
             // Se a comanda unificada possui outros serviços ativos de outros agendamentos, remove apenas o item cancelado
             const remainingItems = c.items.filter((it) => it.appointmentId !== id);
             if (c.appointmentIds && c.appointmentIds.length > 1 && remainingItems.length > 0) {
-              const newSubtotal = remainingItems.reduce((acc, it) => acc + it.price * (it.quantity || 1), 0);
-              const newTotal = Math.max(0, newSubtotal - (c.discount || 0));
+              const newSubtotalCents = remainingItems.reduce(
+                (acc, it) => acc + toCents(it.price) * Math.max(1, it.quantity || 1),
+                0
+              );
+              const clampedDiscountCents = clampCents(toCents(c.discount || 0), 0, newSubtotalCents);
+              const surchargeCents = Math.max(0, toCents(c.surcharge || 0));
               const updatedPartialCmd: Comanda = {
                 ...c,
                 items: remainingItems,
                 appointmentIds: c.appointmentIds.filter((aid) => aid !== id),
-                appointmentId: c.appointmentId === id ? (c.appointmentIds.find((aid) => aid !== id) || c.appointmentId) : c.appointmentId,
+                appointmentId:
+                  c.appointmentId === id
+                    ? c.appointmentIds.find((aid) => aid !== id) || c.appointmentId
+                    : c.appointmentId,
                 professionalIds: getComandaProfessionalIds({ ...c, items: remainingItems }),
                 professionalName: getComandaProfessionalsLabel({ ...c, items: remainingItems }, professionals),
-                subtotal: newSubtotal,
-                total: newTotal,
+                subtotal: fromCents(newSubtotalCents),
+                discount: fromCents(clampedDiscountCents),
+                total: fromCents(newSubtotalCents - clampedDiscountCents + surchargeCents),
               };
               syncComandaToFirestore(updatedPartialCmd).catch(console.warn);
               return updatedPartialCmd;
@@ -3007,21 +3606,26 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
             (c.clientPhone &&
               c.clientPhone === app.clientPhone &&
               c.businessId === app.businessId &&
-              c.createdAt.startsWith(app.date));
+              toStudioDateString(c.createdAt) === toStudioDateString(app.date));
 
           if (matchesApp && c.status === 'aberta') {
             const remainingItems = c.items.filter((it) => it.appointmentId !== app.id);
             if (c.appointmentIds && c.appointmentIds.length > 1 && remainingItems.length > 0) {
-              const newSubtotal = remainingItems.reduce((acc, it) => acc + it.price * (it.quantity || 1), 0);
-              const newTotal = Math.max(0, newSubtotal - (c.discount || 0));
+              const newSubtotalCents = remainingItems.reduce(
+                (acc, it) => acc + toCents(it.price) * Math.max(1, it.quantity || 1),
+                0
+              );
+              const clampedDiscountCents = clampCents(toCents(c.discount || 0), 0, newSubtotalCents);
+              const surchargeCents = Math.max(0, toCents(c.surcharge || 0));
               const updatedPartialCmd: Comanda = {
                 ...c,
                 items: remainingItems,
                 appointmentIds: c.appointmentIds.filter((aid) => aid !== app.id),
                 professionalIds: getComandaProfessionalIds({ ...c, items: remainingItems }),
                 professionalName: getComandaProfessionalsLabel({ ...c, items: remainingItems }, professionals),
-                subtotal: newSubtotal,
-                total: newTotal,
+                subtotal: fromCents(newSubtotalCents),
+                discount: fromCents(clampedDiscountCents),
+                total: fromCents(newSubtotalCents - clampedDiscountCents + surchargeCents),
               };
               syncComandaToFirestore(updatedPartialCmd).catch(console.warn);
               return updatedPartialCmd;
@@ -3040,14 +3644,14 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         })
       );
     } else {
-      // Atualiza profissional no item específico da comanda associada caso alterado
+      // Atualiza profissional no item específico SOMENTE se a comanda ainda estiver aberta (preserva snapshots de comandas fechadas)
       setComandas((prev) =>
         prev.map((c) => {
           const matchesApp =
             c.id === app.comandaId ||
             c.appointmentId === app.id ||
             (c.appointmentIds && c.appointmentIds.includes(app.id));
-          if (!matchesApp) return c;
+          if (!matchesApp || c.status !== 'aberta') return c;
 
           const newProName =
             app.professionalName ||
@@ -3065,12 +3669,13 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
               professionals,
               app.professionalId
             );
+            const itemGrossCents = toCents(it.price) * Math.max(1, it.quantity || 1);
             return {
               ...it,
               professionalId: app.professionalId,
               professionalName: newProName,
               commissionPercentage: commPct,
-              commissionValue: (it.price * (it.quantity || 1) * commPct) / 100,
+              commissionValue: fromCents(calcPercentCents(itemGrossCents, commPct)),
             };
           });
 
@@ -3147,8 +3752,22 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       appointmentsCountMonth: 0,
     };
     setProfessionals((prev) => [...prev, newPro]);
-    createTenantUserInFirebaseAuth(newPro.email, newPro.password || 'pro123').catch(console.warn);
-    syncProfessionalToFirestore(newPro).catch(console.warn);
+    createTenantUserInFirebaseAuth(newPro.email, newPro.password || 'pro123', {
+      keepCurrentSession: true,
+    })
+      .then((res) => {
+        const proWithUid: Professional = res.user?.uid
+          ? { ...newPro, ownerUid: res.user.uid }
+          : newPro;
+        if (res.user?.uid) {
+          setProfessionals((prev) => prev.map((p) => (p.id === id ? proWithUid : p)));
+        }
+        return syncProfessionalToFirestore(proWithUid);
+      })
+      .catch((err) => {
+        console.warn('Erro ao provisionar profissional:', err);
+        syncProfessionalToFirestore(newPro).catch(console.warn);
+      });
     addNotification({
       title: 'Novo membro na equipe',
       message: `${pro.name} foi cadastrado(a) em ${businesses.find((b) => b.id === pro.businessId)?.tradeName || 'Studio'}.`,
@@ -3361,6 +3980,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       businessId: targetClient.businessId,
       tenant_id: targetClient.tenant_id || targetClient.businessId,
       clientId: targetClient.id,
+      ...(targetClient.ownerUid ? { clientUid: targetClient.ownerUid } : {}),
       clientName: targetClient.name,
       ...(targetClient.email ? { clientEmail: targetClient.email } : {}),
       ...(targetClient.phone ? { clientPhone: targetClient.phone } : {}),
@@ -3721,75 +4341,264 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     });
   };
 
-  const createOrUpdateComanda = (comanda: Comanda) => {
-    setComandas((prev) => {
-      const idx = prev.findIndex((c) => c.id === comanda.id);
-      if (idx >= 0) {
-        const copy = [...prev];
-        copy[idx] = comanda;
-        return copy;
-      }
-      return [comanda, ...prev];
-    });
-    syncComandaToFirestore(comanda).catch(console.warn);
+  const stripUndefinedDeep = <T,>(value: T): T => {
+    if (Array.isArray(value)) {
+      return value.map((v) => stripUndefinedDeep(v)) as unknown as T;
+    }
+    if (value && typeof value === 'object' && !(value instanceof Date)) {
+      const cleaned: Record<string, unknown> = {};
+      Object.entries(value as Record<string, unknown>).forEach(([k, v]) => {
+        if (v !== undefined) {
+          cleaned[k] = stripUndefinedDeep(v);
+        }
+      });
+      return cleaned as T;
+    }
+    return value;
   };
 
-  const closeComanda = (
-    id: string,
-    paymentMethod: 'pix' | 'cartao_credito' | 'cartao_debito' | 'dinheiro',
-    discount: number = 0
-  ) => {
-    const now = new Date();
-    const closedTime = `${now.getHours().toString().padStart(2, '0')}:${now.getMinutes().toString().padStart(2, '0')}`;
-    const closedAt = `${now.toISOString().split('T')[0]} ${closedTime}`;
+  const createOrUpdateComanda = (comanda: Comanda) => {
+    if (comanda.status === 'fechada' || comanda.status === 'estornada') {
+      return;
+    }
+    const itemsGrossCents = (comanda.items || []).reduce(
+      (acc, it) => acc + toCents(it.price) * Math.max(1, it.quantity || 1),
+      0
+    );
+    const discountCents = clampCents(toCents(comanda.discount || 0), 0, itemsGrossCents);
+    const surchargeCents = Math.max(0, toCents(comanda.surcharge || 0));
+    const normalized: Comanda = {
+      ...comanda,
+      tenant_id: comanda.tenant_id || comanda.businessId,
+      subtotal: fromCents(itemsGrossCents),
+      discount: fromCents(discountCents),
+      surcharge: surchargeCents > 0 ? fromCents(surchargeCents) : undefined,
+      total: fromCents(itemsGrossCents - discountCents + surchargeCents),
+    };
 
-    const targetComanda = comandas.find((c) => c.id === id);
-    const finalTotal = targetComanda ? Math.max(0, targetComanda.subtotal - discount) : 0;
-
-    setComandas((prev) =>
-      prev.map((c) => {
-        if (c.id === id) {
-          const updatedTotal = Math.max(0, c.subtotal - discount);
-          const proIds = getComandaProfessionalIds(c);
-          const updatedCmd: Comanda = {
-            ...c,
-            discount,
-            total: updatedTotal,
-            paymentMethod,
-            status: 'fechada',
-            closedAt,
-            professionalIds: proIds.length > 0 ? proIds : c.professionalIds,
-            professionalName: getComandaProfessionalsLabel(c, professionals),
-          };
-          syncComandaToFirestore(updatedCmd).catch(console.warn);
-          return updatedCmd;
+    setComandas((prev) => {
+      const idx = prev.findIndex((c) => c.id === normalized.id);
+      if (idx >= 0) {
+        if (prev[idx].status === 'fechada' || prev[idx].status === 'estornada') {
+          return prev;
         }
-        return c;
+        const copy = [...prev];
+        copy[idx] = normalized;
+        return copy;
+      }
+      return [normalized, ...prev];
+    });
+    syncComandaToFirestore(normalized).catch(console.warn);
+  };
+
+  const closeComanda = async (
+    id: string,
+    paymentInput:
+      | PaymentMethodType
+      | Array<{
+          method: PaymentMethodType;
+          amount: number;
+          feePercent?: number;
+          reference?: string;
+        }>,
+    discount: number = 0,
+    surcharge: number = 0
+  ): Promise<{ success: boolean; error?: string; comanda?: Comanda }> => {
+    const targetComanda = comandas.find((c) => c.id === id);
+    if (!targetComanda) {
+      return { success: false, error: 'Comanda não encontrada.' };
+    }
+    if (targetComanda.status !== 'aberta') {
+      return {
+        success: false,
+        error: 'Esta comanda já foi finalizada, cancelada ou estornada e não pode ser recebida novamente.',
+      };
+    }
+
+    const items = targetComanda.items || [];
+    const itemsGrossCents = items.reduce(
+      (acc, it) => acc + toCents(it.price) * Math.max(1, it.quantity || 1),
+      0
+    );
+    const subtotalCents = itemsGrossCents;
+    const discountCents = clampCents(toCents(discount || 0), 0, subtotalCents);
+    const surchargeCents = Math.max(0, toCents(surcharge || 0));
+    const totalCents = subtotalCents - discountCents + surchargeCents;
+    const closedAt = getStudioDateTimeString();
+
+    let normalizedPayments: ComandaPayment[] = [];
+    if (typeof paymentInput === 'string') {
+      normalizedPayments = [
+        {
+          id: `pay_${Date.now()}_0`,
+          method: paymentInput,
+          amount: fromCents(totalCents),
+          feePercent: 0,
+          feeAmount: 0,
+          paidAt: closedAt,
+        },
+      ];
+    } else {
+      if (!Array.isArray(paymentInput) || paymentInput.length === 0) {
+        return { success: false, error: 'Informe ao menos uma forma de pagamento.' };
+      }
+
+      if (totalCents === 0 && paymentInput.every((p) => toCents(p.amount) === 0)) {
+        normalizedPayments = [
+          {
+            id: `pay_${Date.now()}_0`,
+            method: paymentInput[0].method || 'pix',
+            amount: 0,
+            feePercent: 0,
+            feeAmount: 0,
+            paidAt: closedAt,
+            ...(paymentInput[0].reference?.trim()
+              ? { reference: paymentInput[0].reference.trim() }
+              : {}),
+          },
+        ];
+      } else {
+        const hasInvalidLine = paymentInput.some((p) => toCents(p.amount) <= 0);
+        if (hasInvalidLine) {
+          return {
+            success: false,
+            error: 'Todas as parcelas do pagamento dividido devem ser maiores que R$ 0,00.',
+          };
+        }
+        const paidSumCents = paymentInput.reduce((acc, p) => acc + toCents(p.amount), 0);
+        if (paidSumCents !== totalCents) {
+          return {
+            success: false,
+            error: `A soma dos pagamentos (R$ ${fromCents(paidSumCents).toFixed(2)}) deve ser igual ao total final (R$ ${fromCents(totalCents).toFixed(2)}).`,
+          };
+        }
+        normalizedPayments = paymentInput.map((p, idx) => {
+          const pAmountCents = toCents(p.amount);
+          const feePct = Math.max(0, Math.min(30, Number(p.feePercent || 0)));
+          const feeCents = calcPercentCents(pAmountCents, feePct);
+          return {
+            id: `pay_${Date.now()}_${idx}`,
+            method: p.method,
+            amount: fromCents(pAmountCents),
+            feePercent: feePct,
+            feeAmount: fromCents(feeCents),
+            paidAt: closedAt,
+            ...(p.reference?.trim() ? { reference: p.reference.trim() } : {}),
+          };
+        });
+      }
+    }
+
+    const cardFeeTotalCents = normalizedPayments.reduce(
+      (acc, p) => acc + toCents(p.feeAmount || 0),
+      0
+    );
+
+    const netForSplitCents = Math.max(0, subtotalCents - discountCents);
+    const grossWeights = items.map(
+      (it) => toCents(it.price) * Math.max(1, it.quantity || 1)
+    );
+    const distributedNetCents = distributeProportionalCents(netForSplitCents, grossWeights);
+
+    const snapshottedItems: ComandaItem[] = items.map((it, idx) => {
+      const hasExplicitPro = Boolean(it.professionalId);
+      const isStudioSale = it.type === 'produto' && !hasExplicitPro;
+      const commPct = isStudioSale
+        ? 0
+        : resolveItemCommissionPercentage(
+            it,
+            services,
+            professionals,
+            targetComanda.professionalId
+          );
+      const netCents = distributedNetCents[idx] ?? 0;
+      const commCents = calcPercentCents(netCents, commPct);
+
+      const cleanItem: ComandaItem = {
+        ...it,
+        netAmount: fromCents(netCents),
+        commissionPercentage: commPct,
+        commissionValue: fromCents(commCents),
+        payoutStatus: 'pendente',
+      };
+      delete cleanItem.payoutId;
+      delete cleanItem.payoutAt;
+      return cleanItem;
+    });
+
+    const commissionTotalCents = snapshottedItems.reduce(
+      (acc, it) => acc + toCents(it.commissionValue || 0),
+      0
+    );
+    const primaryPaymentMethod = normalizedPayments
+      .slice()
+      .sort((a, b) => b.amount - a.amount)[0].method;
+    const proIds = getComandaProfessionalIds({ ...targetComanda, items: snapshottedItems });
+
+    const updatedCmd: Comanda = {
+      ...targetComanda,
+      tenant_id: targetComanda.businessId,
+      items: snapshottedItems,
+      subtotal: fromCents(subtotalCents),
+      discount: fromCents(discountCents),
+      ...(surchargeCents > 0 ? { surcharge: fromCents(surchargeCents) } : {}),
+      total: fromCents(totalCents),
+      paymentMethod: primaryPaymentMethod,
+      payments: normalizedPayments,
+      cardFeeTotal: fromCents(cardFeeTotalCents),
+      commissionTotal: fromCents(commissionTotalCents),
+      commissionPayoutStatus: commissionTotalCents > 0 ? 'pendente' : 'pago',
+      status: 'fechada',
+      closedAt,
+      closedByUserId: firebaseUser?.uid || activeClaims?.email || currentRole,
+      professionalIds: proIds.length > 0 ? proIds : targetComanda.professionalIds,
+      professionalName: getComandaProfessionalsLabel(
+        { ...targetComanda, items: snapshottedItems },
+        professionals
+      ),
+    };
+    if (surchargeCents === 0) {
+      delete updatedCmd.surcharge;
+    }
+
+    try {
+      await runTransaction(db, async (tx) => {
+        const cmdRef = doc(db, 'comandas', id);
+        const snap = await tx.get(cmdRef);
+        if (snap.exists() && snap.data()?.status !== 'aberta') {
+          throw new Error('Comanda já foi finalizada, cancelada ou estornada em outro terminal.');
+        }
+        tx.set(cmdRef, stripUndefinedDeep(updatedCmd));
+      });
+    } catch (err: any) {
+      const msg = err?.message || 'Erro ao registrar recebimento no Firestore.';
+      return { success: false, error: msg };
+    }
+
+    setComandas((prev) => {
+      const exists = prev.some((c) => c.id === id);
+      return exists ? prev.map((c) => (c.id === id ? updatedCmd : c)) : [updatedCmd, ...prev];
+    });
+
+    const linkedAppIds = new Set<string>();
+    if (targetComanda.appointmentId) linkedAppIds.add(targetComanda.appointmentId);
+    (targetComanda.appointmentIds || []).forEach((aid) => linkedAppIds.add(aid));
+    (targetComanda.items || []).forEach((it) => {
+      if (it.appointmentId) linkedAppIds.add(it.appointmentId);
+    });
+
+    setAppointments((prev) =>
+      prev.map((a) => {
+        if (linkedAppIds.has(a.id) || a.comandaId === id) {
+          if (a.status === 'cancelado') return a;
+          const updatedApp: Appointment = { ...a, status: 'concluido', paymentStatus: 'pago' };
+          syncAppointmentToFirestore(updatedApp).catch(console.warn);
+          return updatedApp;
+        }
+        return a;
       })
     );
 
-    if (targetComanda) {
-      const linkedAppIds = new Set<string>();
-      if (targetComanda.appointmentId) linkedAppIds.add(targetComanda.appointmentId);
-      (targetComanda.appointmentIds || []).forEach((aid) => linkedAppIds.add(aid));
-      (targetComanda.items || []).forEach((it) => {
-        if (it.appointmentId) linkedAppIds.add(it.appointmentId);
-      });
-
-      setAppointments((prev) =>
-        prev.map((a) => {
-          if (linkedAppIds.has(a.id) || a.comandaId === id) {
-            if (a.status === 'cancelado') return a;
-            const updatedApp: Appointment = { ...a, status: 'concluido', paymentStatus: 'pago' };
-            syncAppointmentToFirestore(updatedApp).catch(console.warn);
-            return updatedApp;
-          }
-          return a;
-        })
-      );
-    }
-
-    // Atualiza status da fila virtual caso este atendimento seja originário de encaixe
     setQueueItems((prev) =>
       prev.map((q) => {
         if (q.comandaId === id && q.status === 'em_atendimento') {
@@ -3805,61 +4614,374 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       })
     );
 
-    // Credita pontos de fidelidade pelos serviços realizados nesta comanda (sem duplicar agendamentos já pontuados)
-    if (targetComanda) {
+    const linkedApp = targetComanda.appointmentId
+      ? appointments.find((a) => a.id === targetComanda.appointmentId)
+      : undefined;
+
+    const matchedCli = findMatchingClientForRecord(clients, targetComanda.businessId, {
+      clientId: linkedApp?.clientId,
+      clientPhone: targetComanda.clientPhone || linkedApp?.clientPhone,
+      clientName: targetComanda.clientName || linkedApp?.clientName,
+    });
+
+    if (matchedCli) {
+      // Atualiza gasto acumulado do cliente de forma exata em centavos
+      setClients((prev) =>
+        prev.map((c) => {
+          if (c.id !== matchedCli.id) return c;
+          const updatedCli: Client = {
+            ...c,
+            totalSpent: fromCents(toCents(c.totalSpent || 0) + totalCents),
+          };
+          syncClientToFirestore(updatedCli).catch(console.warn);
+          return updatedCli;
+        })
+      );
+
       const biz = businesses.find((b) => b.id === targetComanda.businessId) || currentBusiness;
       const loyaltyCfg = getBusinessLoyaltyConfig(biz);
-
       if (loyaltyCfg.enabled) {
-        const linkedApp = targetComanda.appointmentId
-          ? appointments.find((a) => a.id === targetComanda.appointmentId)
-          : undefined;
-
-        const matchedCli = findMatchingClientForRecord(clients, targetComanda.businessId, {
-          clientId: linkedApp?.clientId,
-          clientPhone: targetComanda.clientPhone || linkedApp?.clientPhone,
-          clientName: targetComanda.clientName || linkedApp?.clientName,
-        });
-
-        if (matchedCli) {
-          const serviceItems = (targetComanda.items || []).filter((it) => it.type === 'servico');
-          serviceItems.forEach((srvItem) => {
-            const alreadyCredited = hasLoyaltyCreditForReference(matchedCli, {
-              appointmentId: srvItem.appointmentId,
-              comandaId: targetComanda.id,
-              comandaItemId: srvItem.id,
-            });
-            if (!alreadyCredited) {
-              const pts = Math.max(1, (srvItem.quantity || 1) * loyaltyCfg.pointsPerService);
-              awardClientLoyaltyPoints(
-                matchedCli.id,
-                pts,
-                `Serviço realizado: ${srvItem.name}`,
-                {
-                  serviceName: srvItem.name,
-                  appointmentId: srvItem.appointmentId,
-                  comandaId: targetComanda.id,
-                  comandaItemId: srvItem.id,
-                  authorName: srvItem.professionalName || targetComanda.professionalName,
-                }
-              );
-            }
+        const serviceItems = snapshottedItems.filter((it) => it.type === 'servico');
+        serviceItems.forEach((srvItem) => {
+          const alreadyCredited = hasLoyaltyCreditForReference(matchedCli, {
+            appointmentId: srvItem.appointmentId,
+            comandaId: targetComanda.id,
+            comandaItemId: srvItem.id,
           });
-        }
+          if (!alreadyCredited) {
+            const pts = Math.max(1, (srvItem.quantity || 1) * loyaltyCfg.pointsPerService);
+            awardClientLoyaltyPoints(
+              matchedCli.id,
+              pts,
+              `Serviço realizado: ${srvItem.name}`,
+              {
+                serviceName: srvItem.name,
+                appointmentId: srvItem.appointmentId,
+                comandaId: targetComanda.id,
+                comandaItemId: srvItem.id,
+                authorName: srvItem.professionalName || updatedCmd.professionalName,
+              }
+            );
+          }
+        });
       }
     }
 
+    const payLabel =
+      normalizedPayments.length > 1
+        ? `Misto (${normalizedPayments.map((p) => p.method.toUpperCase()).join(' + ')})`
+        : primaryPaymentMethod.toUpperCase();
+
     addNotification({
       title: 'Comanda recebida',
-      message: `Recebimento de R$ ${finalTotal.toFixed(2)} via ${paymentMethod.toUpperCase()} confirmado.`,
+      message: `Recebimento de R$ ${fromCents(totalCents).toFixed(2)} via ${payLabel} confirmado.`,
       type: 'payment',
     });
+
+    return { success: true, comanda: updatedCmd };
+  };
+
+  const refundClosedComanda = async (
+    id: string,
+    reason: string = 'Estorno solicitado no caixa'
+  ): Promise<{ success: boolean; error?: string }> => {
+    if (
+      currentRole === 'profissional' ||
+      currentRole === 'client' ||
+      activeClaims?.role === 'professional' ||
+      activeClaims?.role === 'client'
+    ) {
+      return { success: false, error: 'Apenas CEO ou Gerente pode estornar comandas fechadas.' };
+    }
+
+    const targetCmd = comandas.find((c) => c.id === id);
+    if (!targetCmd) {
+      return { success: false, error: 'Comanda não encontrada.' };
+    }
+    if (targetCmd.status !== 'fechada') {
+      return { success: false, error: 'Somente comandas pagas/fechadas podem ser estornadas.' };
+    }
+    const hasPaidCommission = (targetCmd.items || []).some((it) => it.payoutStatus === 'pago');
+    if (hasPaidCommission) {
+      return {
+        success: false,
+        error: 'Não é possível estornar esta comanda porque já existe comissão liquidada ao profissional.',
+      };
+    }
+
+    const refundedAt = getStudioDateTimeString();
+    const refundedCmd: Comanda = {
+      ...targetCmd,
+      status: 'estornada',
+      refundedAt,
+      refundReason: reason.trim() || 'Estorno solicitado no caixa',
+      refundedByUserId: firebaseUser?.uid || activeClaims?.email || currentRole,
+    };
+
+    try {
+      await runTransaction(db, async (tx) => {
+        const cmdRef = doc(db, 'comandas', id);
+        const snap = await tx.get(cmdRef);
+        if (snap.exists()) {
+          const data = snap.data() as Comanda;
+          if (data.status !== 'fechada') {
+            throw new Error('A comanda não está mais com status fechada no banco de dados.');
+          }
+          if ((data.items || []).some((it) => it.payoutStatus === 'pago')) {
+            throw new Error('Comissão já liquidada para esta comanda.');
+          }
+        }
+        tx.set(cmdRef, stripUndefinedDeep(refundedCmd));
+      });
+    } catch (err: any) {
+      return { success: false, error: err?.message || 'Erro ao processar estorno no Firestore.' };
+    }
+
+    setComandas((prev) => prev.map((c) => (c.id === id ? refundedCmd : c)));
+
+    const linkedAppIds = new Set<string>();
+    if (targetCmd.appointmentId) linkedAppIds.add(targetCmd.appointmentId);
+    (targetCmd.appointmentIds || []).forEach((aid) => linkedAppIds.add(aid));
+    (targetCmd.items || []).forEach((it) => {
+      if (it.appointmentId) linkedAppIds.add(it.appointmentId);
+    });
+
+    setAppointments((prev) =>
+      prev.map((a) => {
+        if (linkedAppIds.has(a.id) || a.comandaId === id) {
+          const revertedApp: Appointment = {
+            ...a,
+            paymentStatus: 'pendente',
+            status: a.status === 'concluido' ? 'agendado' : a.status,
+          };
+          syncAppointmentToFirestore(revertedApp).catch(console.warn);
+          return revertedApp;
+        }
+        return a;
+      })
+    );
+
+    const linkedApp = targetCmd.appointmentId
+      ? appointments.find((a) => a.id === targetCmd.appointmentId)
+      : undefined;
+    const matchedCli = findMatchingClientForRecord(clients, targetCmd.businessId, {
+      clientId: linkedApp?.clientId,
+      clientPhone: targetCmd.clientPhone || linkedApp?.clientPhone,
+      clientName: targetCmd.clientName || linkedApp?.clientName,
+    });
+    if (matchedCli) {
+      const cmdTotalCents = toCents(targetCmd.total || 0);
+      setClients((prev) =>
+        prev.map((c) => {
+          if (c.id !== matchedCli.id) return c;
+          const updatedCli: Client = {
+            ...c,
+            totalSpent: fromCents(Math.max(0, toCents(c.totalSpent || 0) - cmdTotalCents)),
+          };
+          syncClientToFirestore(updatedCli).catch(console.warn);
+          return updatedCli;
+        })
+      );
+    }
+
+    addNotification({
+      title: 'Comanda Estornada',
+      message: `Comanda #${id.replace('cmd_', '')} (${targetCmd.clientName}) estornada: ${refundedCmd.refundReason}.`,
+      type: 'system',
+    });
+
+    return { success: true };
+  };
+
+  const settleProfessionalCommissions = async (params: {
+    professionalId: string;
+    itemKeys: string[];
+    paymentMethod: PaymentMethodType;
+    reference?: string;
+    notes?: string;
+  }): Promise<{ success: boolean; error?: string; payout?: CommissionPayout }> => {
+    if (
+      currentRole === 'profissional' ||
+      currentRole === 'client' ||
+      activeClaims?.role === 'professional' ||
+      activeClaims?.role === 'client'
+    ) {
+      return { success: false, error: 'Apenas CEO ou Gerente pode liquidar repasses de comissão.' };
+    }
+
+    const { professionalId, itemKeys, paymentMethod, reference, notes } = params;
+    if (!professionalId || !itemKeys || itemKeys.length === 0) {
+      return { success: false, error: 'Selecione ao menos um item pendente para liquidar.' };
+    }
+
+    const pro = professionals.find((p) => p.id === professionalId);
+    const itemsByComanda = new Map<string, Set<string>>();
+    itemKeys.forEach((key) => {
+      const [cid, itemId] = key.split('::');
+      if (cid && itemId) {
+        if (!itemsByComanda.has(cid)) itemsByComanda.set(cid, new Set());
+        itemsByComanda.get(cid)!.add(itemId);
+      }
+    });
+
+    const uniqueCmdIds = Array.from(itemsByComanda.keys());
+    if (uniqueCmdIds.length === 0) {
+      return { success: false, error: 'Nenhum item válido selecionado para liquidação.' };
+    }
+
+    const paidAt = getStudioDateTimeString();
+    const payoutId = `pay_${Date.now()}`;
+    let createdPayout: CommissionPayout | null = null;
+    const updatedComandasMap = new Map<string, Comanda>();
+
+    try {
+      await runTransaction(db, async (tx) => {
+        // Phase 1: ALL reads before any writes
+        const cmdSnaps = await Promise.all(
+          uniqueCmdIds.map((cid) => tx.get(doc(db, 'comandas', cid)))
+        );
+
+        let totalPayoutCents = 0;
+        const settledKeys: string[] = [];
+        const settledCmdIds: string[] = [];
+        let resolvedBizId = currentBusiness?.id || pro?.businessId || '';
+
+        cmdSnaps.forEach((snap, idx) => {
+          const cid = uniqueCmdIds[idx];
+          const localCmd = comandas.find((c) => c.id === cid);
+          const cmd = snap.exists() ? (snap.data() as Comanda) : localCmd;
+          if (!cmd) {
+            throw new Error(`Comanda ${cid} não encontrada.`);
+          }
+          if (cmd.status !== 'fechada') {
+            throw new Error(`A comanda #${cid.replace('cmd_', '')} não está fechada.`);
+          }
+          resolvedBizId = resolvedBizId || cmd.businessId;
+          const targetItemIds = itemsByComanda.get(cid)!;
+
+          const updatedItems = (cmd.items || []).map((it) => {
+            if (!targetItemIds.has(it.id)) return it;
+            if (it.payoutStatus === 'pago') {
+              throw new Error(`O item "${it.name}" da comanda #${cid.replace('cmd_', '')} já foi pago.`);
+            }
+            const itemProId = it.professionalId || (it.type === 'servico' ? cmd.professionalId : '');
+            if (itemProId !== professionalId) {
+              throw new Error(`O item "${it.name}" não pertence ao profissional selecionado.`);
+            }
+            const netAmt =
+              typeof it.netAmount === 'number'
+                ? it.netAmount
+                : it.price * Math.max(1, it.quantity || 1);
+            const pct = resolveItemCommissionPercentage(it, services, professionals, cmd.professionalId);
+            const commCents =
+              typeof it.commissionValue === 'number'
+                ? toCents(it.commissionValue)
+                : calcPercentCents(toCents(netAmt), pct);
+            if (commCents <= 0) return it;
+
+            totalPayoutCents += commCents;
+            settledKeys.push(`${cid}::${it.id}`);
+            return {
+              ...it,
+              netAmount: netAmt,
+              commissionPercentage: pct,
+              commissionValue: fromCents(commCents),
+              payoutStatus: 'pago' as const,
+              payoutId,
+              payoutAt: paidAt,
+            };
+          });
+
+          const commissionableItems = updatedItems.filter(
+            (it) =>
+              (it.professionalId || (it.type === 'servico' ? cmd.professionalId : '')) &&
+              (it.commissionValue || 0) > 0
+          );
+          const allPaid =
+            commissionableItems.length > 0 &&
+            commissionableItems.every((it) => it.payoutStatus === 'pago');
+          const somePaid = commissionableItems.some((it) => it.payoutStatus === 'pago');
+
+          const updatedCmd: Comanda = {
+            ...cmd,
+            items: updatedItems,
+            commissionPayoutStatus: allPaid ? 'pago' : somePaid ? 'parcial' : 'pendente',
+          };
+          updatedComandasMap.set(cid, updatedCmd);
+          settledCmdIds.push(cid);
+        });
+
+        if (totalPayoutCents <= 0 || settledKeys.length === 0) {
+          throw new Error('O valor total de comissão selecionada é R$ 0,00.');
+        }
+
+        const payout: CommissionPayout = {
+          id: payoutId,
+          businessId: resolvedBizId,
+          tenant_id: resolvedBizId,
+          professionalId,
+          professionalName: pro?.name || 'Profissional',
+          totalAmount: fromCents(totalPayoutCents),
+          itemsCount: settledKeys.length,
+          itemKeys: settledKeys,
+          comandaIds: settledCmdIds,
+          paymentMethod,
+          ...(reference?.trim() ? { reference: reference.trim() } : {}),
+          ...(notes?.trim() ? { notes: notes.trim() } : {}),
+          paidAt,
+          paidByUserId: firebaseUser?.uid || activeClaims?.email || currentRole,
+          paidByName: activeClaims?.name || superAdminUser?.name || 'Gerência',
+          status: 'concluido',
+          createdAt: paidAt,
+        };
+        createdPayout = payout;
+
+        // Phase 2: ALL writes after reads
+        tx.set(doc(db, 'commissionPayouts', payout.id), stripUndefinedDeep(payout));
+        updatedComandasMap.forEach((uCmd, cid) => {
+          tx.set(doc(db, 'comandas', cid), stripUndefinedDeep(uCmd));
+        });
+      });
+    } catch (err: any) {
+      return {
+        success: false,
+        error: err?.message || 'Falha ao liquidar comissões no Firestore.',
+      };
+    }
+
+    if (createdPayout) {
+      const finalizedPayout = createdPayout as CommissionPayout;
+      setComandas((prev) => prev.map((c) => updatedComandasMap.get(c.id) || c));
+      setCommissionPayouts((prev) => [
+        finalizedPayout,
+        ...prev.filter((p) => p.id !== finalizedPayout.id),
+      ]);
+
+      addNotification({
+        title: 'Repasse de Comissão Realizado',
+        message: `Pago R$ ${finalizedPayout.totalAmount.toFixed(2)} para ${finalizedPayout.professionalName} (${finalizedPayout.itemsCount} itens) via ${paymentMethod.toUpperCase()}.`,
+        type: 'payment',
+      });
+
+      return { success: true, payout: finalizedPayout };
+    }
+
+    return { success: false, error: 'Erro inesperado ao registrar repasse.' };
   };
 
   const cancelComanda = (id: string, reason?: string) => {
+    const targetCmd = comandas.find((c) => c.id === id);
+    if (targetCmd && targetCmd.status !== 'aberta') {
+      addNotification({
+        title: 'Ação Bloqueada',
+        message: 'Comandas já pagas não podem ser canceladas; utilize o estorno se necessário.',
+        type: 'system',
+      });
+      return;
+    }
+
     const nowIso = new Date().toISOString();
     const reasonText = reason || 'Cancelada manualmente no caixa';
-    const targetCmd = comandas.find((c) => c.id === id);
 
     setComandas((prev) =>
       prev.map((c) => {
@@ -3914,45 +5036,44 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
   const reopenComanda = (id: string) => {
     const targetCmd = comandas.find((c) => c.id === id);
+    if (!targetCmd) return;
 
-    setComandas((prev) =>
-      prev.map((c) => {
-        if (c.id === id) {
-          const updatedCmd: Comanda = {
-            ...c,
-            status: 'aberta',
-            canceledAt: undefined,
-            cancelReason: undefined,
+    if (targetCmd.status === 'fechada' || targetCmd.status === 'estornada') {
+      addNotification({
+        title: 'Reabertura Não Permitida',
+        message: 'Comandas pagas ou estornadas não podem ser reabertas para edição.',
+        type: 'system',
+      });
+      return;
+    }
+
+    const reopenedCmd: Comanda = { ...targetCmd, status: 'aberta' };
+    delete reopenedCmd.canceledAt;
+    delete reopenedCmd.cancelReason;
+
+    setComandas((prev) => prev.map((c) => (c.id === id ? reopenedCmd : c)));
+    setDoc(doc(db, 'comandas', id), stripUndefinedDeep(reopenedCmd)).catch(console.warn);
+
+    const linkedAppIds = new Set<string>();
+    if (targetCmd.appointmentId) linkedAppIds.add(targetCmd.appointmentId);
+    (targetCmd.appointmentIds || []).forEach((aid) => linkedAppIds.add(aid));
+    (targetCmd.items || []).forEach((it) => {
+      if (it.appointmentId) linkedAppIds.add(it.appointmentId);
+    });
+
+    setAppointments((prev) =>
+      prev.map((a) => {
+        if ((linkedAppIds.has(a.id) || a.comandaId === id) && a.status === 'cancelado') {
+          const updatedApp: Appointment = {
+            ...a,
+            status: 'agendado',
           };
-          syncComandaToFirestore(updatedCmd).catch(console.warn);
-          return updatedCmd;
+          syncAppointmentToFirestore(updatedApp).catch(console.warn);
+          return updatedApp;
         }
-        return c;
+        return a;
       })
     );
-
-    if (targetCmd) {
-      const linkedAppIds = new Set<string>();
-      if (targetCmd.appointmentId) linkedAppIds.add(targetCmd.appointmentId);
-      (targetCmd.appointmentIds || []).forEach((aid) => linkedAppIds.add(aid));
-      (targetCmd.items || []).forEach((it) => {
-        if (it.appointmentId) linkedAppIds.add(it.appointmentId);
-      });
-
-      setAppointments((prev) =>
-        prev.map((a) => {
-          if ((linkedAppIds.has(a.id) || a.comandaId === id) && a.status === 'cancelado') {
-            const updatedApp: Appointment = {
-              ...a,
-              status: 'agendado',
-            };
-            syncAppointmentToFirestore(updatedApp).catch(console.warn);
-            return updatedApp;
-          }
-          return a;
-        })
-      );
-    }
 
     addNotification({
       title: 'Comanda Reaberta',
@@ -4161,6 +5282,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       chosenPro.id
     );
 
+    const queuePriceCents = toCents(item.servicePrice);
     const newComanda: Comanda = {
       id: newComandaId,
       businessId: currentBusiness?.id || '',
@@ -4175,20 +5297,20 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           id: `item_${Date.now()}`,
           name: item.serviceName,
           type: 'servico',
-          price: item.servicePrice,
+          price: fromCents(queuePriceCents),
           quantity: 1,
           serviceId: item.serviceId,
           professionalId: chosenPro.id,
           professionalName: chosenPro.name,
           commissionPercentage: queueCommPct,
-          commissionValue: (item.servicePrice * queueCommPct) / 100,
+          commissionValue: fromCents(calcPercentCents(queuePriceCents, queueCommPct)),
         },
       ],
-      subtotal: item.servicePrice,
+      subtotal: fromCents(queuePriceCents),
       discount: 0,
-      total: item.servicePrice,
+      total: fromCents(queuePriceCents),
       status: 'aberta',
-      createdAt: new Date().toISOString(),
+      createdAt: getStudioDateTimeString(),
     };
 
     await syncComandaToFirestore(newComanda);
@@ -4425,8 +5547,12 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
         comandas,
         activeComandas,
+        commissionPayouts,
+        activeCommissionPayouts,
         createOrUpdateComanda,
         closeComanda,
+        refundClosedComanda,
+        settleProfessionalCommissions,
         cancelComanda,
         reopenComanda,
 

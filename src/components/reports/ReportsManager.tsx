@@ -55,8 +55,16 @@ import {
   Cell,
 } from 'recharts';
 import { useApp } from '../../context/AppContext';
-import { Appointment, Comanda, Professional, Service, Client } from '../../types';
-import { getTodayDateString } from '../../utils/date';
+import { Appointment, Comanda, PaymentMethodType, Professional, Service, Client } from '../../types';
+import {
+  addDaysToDate,
+  enumerateDateRange,
+  formatDateBR,
+  getStudioDateParts,
+  getTodayDateString,
+  getWeekdayFromDateString,
+  toStudioDateString,
+} from '../../utils/date';
 import { formatCurrency } from '../../utils/availability';
 import { QueueVsAppointmentsReport } from './QueueVsAppointmentsReport';
 import { LoyaltyAnalyticsReport } from './LoyaltyAnalyticsReport';
@@ -68,6 +76,8 @@ import {
   isAppointmentCoveredByClosedComanda,
   resolveItemCommissionPercentage,
 } from '../../utils/commissions';
+import { getComandaCashDate, getPaymentBreakdownFromComanda } from '../../utils/financialMetrics';
+import { calcPercentCents, fromCents, toCents } from '../../utils/money';
 
 type PeriodOption = 'hoje' | '7d' | '30d' | 'mes' | '90d' | 'ano' | 'customizado';
 type ActiveSubView =
@@ -134,8 +144,14 @@ export const ReportsManager: React.FC = () => {
   const [selectedCategory, setSelectedCategory] = useState<string>('all');
   const [selectedStatus, setSelectedStatus] = useState<string>('all');
   const [activeSubView, setActiveSubView] = useState<ActiveSubView>('visao_geral');
-  const [useSimulatedFallback, setUseSimulatedFallback] = useState<boolean>(false);
+  const [useSimulatedFallback] = useState<boolean>(false);
   const [exportNotice, setExportNotice] = useState<string | null>(null);
+
+  // RBAC: perfil 'profissional' fica restrito estritamente aos seus próprios dados
+  const effectiveProId =
+    currentRole === 'profissional' && currentProfessional
+      ? currentProfessional.id
+      : selectedProId;
 
   const loyaltyParticipatingCount = useMemo(() => {
     const cfg = getBusinessLoyaltyConfig(currentBusiness);
@@ -145,68 +161,79 @@ export const ReportsManager: React.FC = () => {
     }).length;
   }, [activeClients, currentBusiness]);
 
-  // Calcula limites de data com base no período selecionado
+  // Calcula limites de data no fuso horário do estúdio (America/Sao_Paulo)
   const { startDate, endDate, dateRangeLabel, dayCount } = useMemo(() => {
-    const end = new Date();
-    end.setHours(23, 59, 59, 999);
-    const start = new Date();
-    start.setHours(0, 0, 0, 0);
-
-    let days = 30;
+    const todayStr = getTodayDateString();
+    const parts = getStudioDateParts();
+    let sDate = todayStr;
+    let eDate = todayStr;
+    let days = 1;
 
     switch (selectedPeriod) {
       case 'hoje':
+        sDate = todayStr;
+        eDate = todayStr;
         days = 1;
         break;
       case '7d':
         days = 7;
-        start.setDate(end.getDate() - 6);
+        sDate = addDaysToDate(todayStr, -6);
+        eDate = todayStr;
         break;
       case '30d':
         days = 30;
-        start.setDate(end.getDate() - 29);
+        sDate = addDaysToDate(todayStr, -29);
+        eDate = todayStr;
         break;
       case 'mes': {
-        start.setDate(1);
-        days = end.getDate();
+        sDate = `${parts.year}-${parts.month}-01`;
+        eDate = todayStr;
+        days = Math.max(1, Number(parts.day) || 1);
         break;
       }
       case '90d':
         days = 90;
-        start.setDate(end.getDate() - 89);
+        sDate = addDaysToDate(todayStr, -89);
+        eDate = todayStr;
         break;
       case 'ano': {
-        start.setMonth(0, 1);
-        const diffTime = Math.abs(end.getTime() - start.getTime());
-        days = Math.ceil(diffTime / (1000 * 60 * 60 * 24));
+        sDate = `${parts.year}-01-01`;
+        eDate = todayStr;
+        const startUtc = Date.UTC(Number(parts.year), 0, 1);
+        const endUtc = Date.UTC(Number(parts.year), Number(parts.month) - 1, Number(parts.day));
+        days = Math.max(1, Math.floor((endUtc - startUtc) / (1000 * 60 * 60 * 24)) + 1);
         break;
       }
       case 'customizado': {
         if (customStartDate && customEndDate) {
-          const s = new Date(customStartDate + 'T00:00:00');
-          const e = new Date(customEndDate + 'T23:59:59');
-          const diff = Math.max(1, Math.ceil(Math.abs(e.getTime() - s.getTime()) / (1000 * 60 * 60 * 24)));
-          const fmtDisplay = (d: Date) =>
-            `${String(d.getDate()).padStart(2, '0')}/${String(d.getMonth() + 1).padStart(2, '0')}/${d.getFullYear()}`;
-          return {
-            startDate: customStartDate,
-            endDate: customEndDate,
-            dateRangeLabel: `${fmtDisplay(s)} até ${fmtDisplay(e)}`,
-            dayCount: diff,
-          };
+          const cleanStart = toStudioDateString(customStartDate);
+          const cleanEnd = toStudioDateString(customEndDate);
+          if (cleanStart && cleanEnd && cleanStart <= cleanEnd) {
+            const [sy, sm, sd] = cleanStart.split('-').map(Number);
+            const [ey, em, ed] = cleanEnd.split('-').map(Number);
+            const diff = Math.max(
+              1,
+              Math.floor((Date.UTC(ey, em - 1, ed) - Date.UTC(sy, sm - 1, sd)) / (1000 * 60 * 60 * 24)) + 1
+            );
+            return {
+              startDate: cleanStart,
+              endDate: cleanEnd,
+              dateRangeLabel: `${formatDateBR(cleanStart)} até ${formatDateBR(cleanEnd)}`,
+              dayCount: diff,
+            };
+          }
         }
+        days = 30;
+        sDate = addDaysToDate(todayStr, -29);
+        eDate = todayStr;
         break;
       }
     }
 
-    const fmt = (d: Date) => d.toISOString().split('T')[0];
-    const fmtDisplay = (d: Date) =>
-      `${String(d.getDate()).padStart(2, '0')}/${String(d.getMonth() + 1).padStart(2, '0')}/${d.getFullYear()}`;
-
     return {
-      startDate: fmt(start),
-      endDate: fmt(end),
-      dateRangeLabel: `${fmtDisplay(start)} até ${fmtDisplay(end)}`,
+      startDate: sDate,
+      endDate: eDate,
+      dateRangeLabel: `${formatDateBR(sDate)} até ${formatDateBR(eDate)}`,
       dayCount: days,
     };
   }, [selectedPeriod, customStartDate, customEndDate]);
@@ -220,11 +247,17 @@ export const ReportsManager: React.FC = () => {
     return Array.from(set).sort();
   }, [activeServices]);
 
-  // 1. Filtragem Real de Agendamentos
+  const allClosedComandas = useMemo(
+    () => activeComandas.filter((c) => c.status === 'fechada'),
+    [activeComandas]
+  );
+
+  // 1. Filtragem Real de Agendamentos (normalizada para America/Sao_Paulo)
   const filteredAppointments = useMemo(() => {
     return activeAppointments.filter((a) => {
-      if (a.date < startDate || a.date > endDate) return false;
-      if (selectedProId !== 'all' && a.professionalId !== selectedProId) return false;
+      const appDate = toStudioDateString(a.date);
+      if (!appDate || appDate < startDate || appDate > endDate) return false;
+      if (effectiveProId !== 'all' && a.professionalId !== effectiveProId) return false;
       if (selectedStatus !== 'all' && a.status !== selectedStatus) return false;
 
       if (selectedCategory !== 'all') {
@@ -234,31 +267,31 @@ export const ReportsManager: React.FC = () => {
 
       return true;
     });
-  }, [activeAppointments, startDate, endDate, selectedProId, selectedCategory, selectedStatus, activeServices]);
+  }, [activeAppointments, startDate, endDate, effectiveProId, selectedCategory, selectedStatus, activeServices]);
 
-  // 2. Filtragem Real de Comandas (incluindo comandas unificadas multi-profissional)
+  // 2. Filtragem Real de Comandas em regime de caixa (America/Sao_Paulo)
   const filteredComandas = useMemo(() => {
     return activeComandas.filter((c) => {
-      const dateStr = (c.closedAt || c.createdAt || '').slice(0, 10);
-      if (dateStr && (dateStr < startDate || dateStr > endDate)) return false;
-      if (selectedProId !== 'all' && !comandaInvolvesProfessional(c, selectedProId)) return false;
+      const dateStr = getComandaCashDate(c);
+      if (!dateStr || dateStr < startDate || dateStr > endDate) return false;
+      if (effectiveProId !== 'all' && !comandaInvolvesProfessional(c, effectiveProId)) return false;
       return true;
     });
-  }, [activeComandas, startDate, endDate, selectedProId]);
+  }, [activeComandas, startDate, endDate, effectiveProId]);
 
   const getScopedComandaAmount = React.useCallback(
     (cmd: Comanda) => {
-      if (selectedProId !== 'all') {
+      if (effectiveProId !== 'all') {
         return getComandaRevenueForProfessional(
           cmd,
-          selectedProId,
+          effectiveProId,
           activeServices,
           activeProfessionals
         ).revenue;
       }
       return cmd.total || 0;
     },
-    [selectedProId, activeServices, activeProfessionals]
+    [effectiveProId, activeServices, activeProfessionals]
   );
 
   const hasRealData = filteredAppointments.length > 0 || filteredComandas.length > 0;
@@ -285,18 +318,18 @@ export const ReportsManager: React.FC = () => {
           { id: 'srv_5', name: 'Manicure & Spa dos Pés', category: 'Unhas', price: 85, durationMinutes: 45, commissionPercentage: 40 },
         ];
 
-    // Curva diária realista
+    // Curva diária
     const timeline = [];
-    const now = new Date();
+    const todayRef = getTodayDateString();
     const count = Math.min(dayCount, 30);
 
     for (let i = count - 1; i >= 0; i--) {
-      const d = new Date(now);
-      d.setDate(d.getDate() - i);
-      const dateStr = d.toISOString().split('T')[0];
-      const dayName = ['Dom', 'Seg', 'Ter', 'Qua', 'Qui', 'Sex', 'Sáb'][d.getDay()];
+      const dateStr = addDaysToDate(todayRef, -i);
+      const dow = getWeekdayFromDateString(dateStr);
+      const dayName = ['Dom', 'Seg', 'Ter', 'Qua', 'Qui', 'Sex', 'Sáb'][dow];
+      const [, mm, dd] = dateStr.split('-').map(Number);
 
-      const isWeekend = d.getDay() === 5 || d.getDay() === 6;
+      const isWeekend = dow === 5 || dow === 6;
       const volume = isWeekend ? Math.floor(10 + Math.random() * 8) : Math.floor(4 + Math.random() * 6);
       const ticket = 95 + Math.floor(Math.random() * 40);
       const faturamento = volume * ticket;
@@ -304,7 +337,7 @@ export const ReportsManager: React.FC = () => {
 
       timeline.push({
         date: dateStr,
-        label: `${dayName} ${d.getDate()}/${d.getMonth() + 1}`,
+        label: `${dayName} ${dd}/${mm}`,
         faturamento,
         faturamentoRealizado,
         volume,
@@ -388,12 +421,15 @@ export const ReportsManager: React.FC = () => {
       };
     }
 
-    // Cálculo com dados reais (comandas fechadas com rateio multi-pro + agendamentos descobertos)
-    const map = new Map<string, ProfessionalMetricItem>();
+    // Cálculo com dados reais em centavos inteiros (comandas fechadas com rateio multi-pro + agendamentos pagos avulsos)
+    const map = new Map<
+      string,
+      ProfessionalMetricItem & { revenueCents: number; commissionCents: number }
+    >();
 
-    // Inicializa todos os profissionais ativos (ou apenas o selecionado no filtro)
+    // Inicializa todos os profissionais ativos (ou apenas o selecionado/autenticado)
     activeProfessionals.forEach((pro) => {
-      if (selectedProId !== 'all' && pro.id !== selectedProId) return;
+      if (effectiveProId !== 'all' && pro.id !== effectiveProId) return;
       const dailyHours = pro.workHours
         ? (() => {
             const [sh, sm] = (pro.workHours.start || '09:00').split(':').map(Number);
@@ -421,6 +457,8 @@ export const ReportsManager: React.FC = () => {
         studioNet: 0,
         ticketMedio: 0,
         commissionRate: pro.commissionPercentage || 40,
+        revenueCents: 0,
+        commissionCents: 0,
       });
     });
 
@@ -444,6 +482,8 @@ export const ReportsManager: React.FC = () => {
           studioNet: 0,
           ticketMedio: 0,
           commissionRate: pro?.commissionPercentage || 40,
+          revenueCents: 0,
+          commissionCents: 0,
         };
         map.set(proId, entry);
       }
@@ -466,7 +506,7 @@ export const ReportsManager: React.FC = () => {
         });
 
         candidatePros.forEach((proId) => {
-          if (selectedProId !== 'all' && proId !== selectedProId) return;
+          if (effectiveProId !== 'all' && proId !== effectiveProId) return;
           const share = getComandaRevenueForProfessional(
             cmd,
             proId,
@@ -475,14 +515,14 @@ export const ReportsManager: React.FC = () => {
           );
           if (share.hasParticipation) {
             const entry = ensureEntry(proId, cmd.professionalName);
-            entry.revenue += share.revenue;
-            entry.commission += share.commission;
+            entry.revenueCents += toCents(share.revenue);
+            entry.commissionCents += toCents(share.commission);
           }
         });
       });
     }
 
-    // Acumula os agendamentos filtrados (volume, horas e receita/comissão de itens não cobertos por comanda fechada)
+    // Acumula os agendamentos filtrados (volume, horas e receita/comissão somente para pagamentos confirmados sem comanda fechada)
     filteredAppointments.forEach((a) => {
       const entry = ensureEntry(a.professionalId, a.professionalName);
 
@@ -495,55 +535,66 @@ export const ReportsManager: React.FC = () => {
 
       if (a.status !== 'cancelado') {
         entry.hoursBooked += (a.durationMinutes || 45) / 60;
-        const isCovered =
-          useComandaLedger && isAppointmentCoveredByClosedComanda(a, closedComandas);
-        if (!isCovered) {
+        const isCovered = isAppointmentCoveredByClosedComanda(a, allClosedComandas);
+        if (!isCovered && a.paymentStatus === 'pago') {
           const srv = activeServices.find((s) => s.id === a.serviceId);
-          const pct = srv?.commissionPercentage ?? entry.commissionRate ?? 40;
-          const price = a.price || 0;
-          entry.revenue += price;
-          entry.commission += (price * pct) / 100;
+          const pct =
+            typeof a.commissionPercentage === 'number'
+              ? a.commissionPercentage
+              : srv?.commissionPercentage ?? entry.commissionRate ?? 40;
+          const priceCents = toCents(a.price || 0);
+          entry.revenueCents += priceCents;
+          entry.commissionCents += calcPercentCents(priceCents, pct);
         }
       }
     });
 
-    // Finaliza médias, comissão efetiva e ocupação
-    const ranking = Array.from(map.values())
+    const ranking: ProfessionalMetricItem[] = Array.from(map.values())
       .map((p) => {
         const hours = Math.round(p.hoursBooked * 10) / 10;
         const occ =
           p.totalHoursAvailable > 0
             ? Math.min(100, Math.round((hours / p.totalHoursAvailable) * 100))
             : 0;
-        const tm = p.appointmentsCount > 0 ? Math.round(p.revenue / p.appointmentsCount) : 0;
-        const commissionRounded = Math.round(p.commission * 100) / 100;
-        const net = Math.max(0, p.revenue - commissionRounded);
+        const revenue = fromCents(p.revenueCents);
+        const commission = fromCents(p.commissionCents);
+        const net = fromCents(Math.max(0, p.revenueCents - p.commissionCents));
+        const tm = p.completedCount > 0 ? fromCents(Math.round(p.revenueCents / p.completedCount)) : 0;
         const effectiveRate =
-          p.revenue > 0 ? Math.round((commissionRounded / p.revenue) * 100) : p.commissionRate;
+          p.revenueCents > 0
+            ? Math.round((p.commissionCents / p.revenueCents) * 100)
+            : p.commissionRate;
 
         return {
-          ...p,
-          hoursBooked: hours,
+          id: p.id,
+          name: p.name,
+          role: p.role,
+          avatar: p.avatar,
+          appointmentsCount: p.appointmentsCount,
+          completedCount: p.completedCount,
+          cancelledCount: p.cancelledCount,
           occupancyRate: occ,
-          ticketMedio: tm,
-          commission: commissionRounded,
+          hoursBooked: hours,
+          totalHoursAvailable: p.totalHoursAvailable,
+          revenue,
+          commission,
           studioNet: net,
+          ticketMedio: tm,
           commissionRate: effectiveRate,
         };
       })
       .sort((a, b) => b.appointmentsCount - a.appointmentsCount || b.revenue - a.revenue);
 
     const totalAppointments = ranking.reduce((acc, p) => acc + p.appointmentsCount, 0);
-    const totalRevenue = ranking.reduce((acc, p) => acc + p.revenue, 0);
-    const totalCommission = ranking.reduce((acc, p) => acc + p.commission, 0);
-    const totalStudioNet = Math.max(0, totalRevenue - totalCommission);
+    const totalRevenueCents = ranking.reduce((acc, p) => acc + toCents(p.revenue), 0);
+    const totalCommissionCents = ranking.reduce((acc, p) => acc + toCents(p.commission), 0);
 
     return {
       ranking,
       totalAppointments,
-      totalRevenue,
-      totalCommission,
-      totalStudioNet,
+      totalRevenue: fromCents(totalRevenueCents),
+      totalCommission: fromCents(totalCommissionCents),
+      totalStudioNet: fromCents(Math.max(0, totalRevenueCents - totalCommissionCents)),
       topPerformer: ranking[0] || null,
     };
   }, [
@@ -552,7 +603,8 @@ export const ReportsManager: React.FC = () => {
     activeServices,
     filteredAppointments,
     filteredComandas,
-    selectedProId,
+    allClosedComandas,
+    effectiveProId,
     selectedCategory,
     selectedStatus,
     dayCount,
@@ -568,7 +620,6 @@ export const ReportsManager: React.FC = () => {
 
       const ranking: ServiceMetricItem[] = [...simulatedData.serviceBreakdown].sort((a, b) => b.appointmentsCount - a.appointmentsCount);
 
-      // Agrupamento por Categoria
       const catMap = new Map<string, { category: string; count: number; revenue: number }>();
       simulatedData.serviceBreakdown.forEach((s) => {
         if (!catMap.has(s.category)) {
@@ -590,10 +641,12 @@ export const ReportsManager: React.FC = () => {
       };
     }
 
-    // Dados Reais (reconciliando itens das comandas fechadas + agendamentos descobertos e comissões reais)
-    const map = new Map<string, ServiceMetricItem>();
+    // Dados Reais (reconciliando itens das comandas fechadas + agendamentos pagos avulsos)
+    const map = new Map<
+      string,
+      ServiceMetricItem & { revenueCents: number; commissionCents: number }
+    >();
 
-    // Inicializa todos os serviços ativos
     activeServices.forEach((srv) => {
       map.set(srv.id, {
         id: srv.id,
@@ -605,6 +658,8 @@ export const ReportsManager: React.FC = () => {
         revenue: 0,
         commission: 0,
         ticketMedio: srv.price,
+        revenueCents: 0,
+        commissionCents: 0,
       });
     });
 
@@ -619,7 +674,7 @@ export const ReportsManager: React.FC = () => {
         const factor = getComandaEffectiveFactor(cmd);
         (cmd.items || []).forEach((it) => {
           if (it.type !== 'servico') return;
-          if (selectedProId !== 'all' && (it.professionalId || cmd.professionalId) !== selectedProId) {
+          if (effectiveProId !== 'all' && (it.professionalId || cmd.professionalId) !== effectiveProId) {
             return;
           }
           const matchedSrv =
@@ -640,6 +695,8 @@ export const ReportsManager: React.FC = () => {
               revenue: 0,
               commission: 0,
               ticketMedio: it.price || 0,
+              revenueCents: 0,
+              commissionCents: 0,
             };
             map.set(srvId, srv);
           }
@@ -647,20 +704,26 @@ export const ReportsManager: React.FC = () => {
           if (!it.appointmentId) {
             srv.appointmentsCount += it.quantity || 1;
           }
-          const netVal = (it.price || 0) * (it.quantity || 1) * factor;
+          const netCents =
+            typeof it.netAmount === 'number'
+              ? toCents(it.netAmount)
+              : Math.round(toCents(it.price || 0) * (it.quantity || 1) * factor);
           const pct = resolveItemCommissionPercentage(
             it,
             activeServices,
             activeProfessionals,
             cmd.professionalId
           );
-          srv.revenue += netVal;
-          srv.commission += (netVal * pct) / 100;
+          const commCents =
+            typeof it.commissionValue === 'number'
+              ? toCents(it.commissionValue)
+              : calcPercentCents(netCents, pct);
+          srv.revenueCents += netCents;
+          srv.commissionCents += commCents;
         });
       });
     }
 
-    // Contabiliza cada agendamento
     filteredAppointments.forEach((a) => {
       if (a.status === 'cancelado') return;
       const catalogSrv = activeServices.find((s) => s.id === a.serviceId);
@@ -678,40 +741,66 @@ export const ReportsManager: React.FC = () => {
           revenue: 0,
           commission: 0,
           ticketMedio: a.price || 0,
+          revenueCents: 0,
+          commissionCents: 0,
         };
         map.set(a.serviceId, srv);
       }
 
       srv.appointmentsCount += 1;
-      const isCovered = useComandaLedger && isAppointmentCoveredByClosedComanda(a, closedComandas);
-      if (!isCovered) {
-        const price = a.price || 0;
-        const commRate = catalogSrv?.commissionPercentage ?? pro?.commissionPercentage ?? 40;
-        srv.revenue += price;
-        srv.commission += (price * commRate) / 100;
+      const isCovered = isAppointmentCoveredByClosedComanda(a, allClosedComandas);
+      if (!isCovered && a.paymentStatus === 'pago') {
+        const priceCents = toCents(a.price || 0);
+        const commRate =
+          typeof a.commissionPercentage === 'number'
+            ? a.commissionPercentage
+            : catalogSrv?.commissionPercentage ?? pro?.commissionPercentage ?? 40;
+        srv.revenueCents += priceCents;
+        srv.commissionCents += calcPercentCents(priceCents, commRate);
       }
     });
 
-    const ranking = Array.from(map.values())
+    const ranking: ServiceMetricItem[] = Array.from(map.values())
       .filter((s) => s.appointmentsCount > 0 || activeServices.some((as) => as.id === s.id))
+      .map((s) => ({
+        id: s.id,
+        name: s.name,
+        category: s.category,
+        price: s.price,
+        durationMinutes: s.durationMinutes,
+        appointmentsCount: s.appointmentsCount,
+        revenue: fromCents(s.revenueCents),
+        commission: fromCents(s.commissionCents),
+        ticketMedio:
+          s.appointmentsCount > 0
+            ? fromCents(Math.round(s.revenueCents / s.appointmentsCount))
+            : s.price,
+      }))
       .sort((a, b) => b.appointmentsCount - a.appointmentsCount || b.revenue - a.revenue);
 
     const totalServicesSold = ranking.reduce((acc, s) => acc + s.appointmentsCount, 0);
-    const totalServicesRevenue = ranking.reduce((acc, s) => acc + s.revenue, 0);
+    const totalServicesRevenue = fromCents(
+      ranking.reduce((acc, s) => acc + toCents(s.revenue), 0)
+    );
 
-    // Agrupamento por Categoria
-    const catMap = new Map<string, { category: string; count: number; revenue: number }>();
+    const catMap = new Map<string, { category: string; count: number; revenueCents: number }>();
     ranking.forEach((s) => {
       const cat = s.category || 'Outros';
       if (!catMap.has(cat)) {
-        catMap.set(cat, { category: cat, count: 0, revenue: 0 });
+        catMap.set(cat, { category: cat, count: 0, revenueCents: 0 });
       }
       const item = catMap.get(cat)!;
       item.count += s.appointmentsCount;
-      item.revenue += s.revenue;
+      item.revenueCents += toCents(s.revenue);
     });
 
-    const categoriesRanking = Array.from(catMap.values()).sort((a, b) => b.revenue - a.revenue);
+    const categoriesRanking = Array.from(catMap.values())
+      .map((c) => ({
+        category: c.category,
+        count: c.count,
+        revenue: fromCents(c.revenueCents),
+      }))
+      .sort((a, b) => b.revenue - a.revenue);
 
     return {
       ranking,
@@ -726,7 +815,8 @@ export const ReportsManager: React.FC = () => {
     activeProfessionals,
     filteredAppointments,
     filteredComandas,
-    selectedProId,
+    allClosedComandas,
+    effectiveProId,
     selectedCategory,
     selectedStatus,
   ]);
@@ -741,66 +831,77 @@ export const ReportsManager: React.FC = () => {
       const totalVolume = simulatedData.timeline.reduce((acc, d) => acc + d.volume, 0);
       const overallTicketMedio = totalVolume > 0 ? totalGrossRevenue / totalVolume : 0;
       const totalCommissions = simulatedData.proBreakdown.reduce((acc, p) => acc + p.commission, 0);
-      const netProfit = totalGrossRevenue - totalCommissions;
-
-      const paymentMethods = [
-        { name: 'PIX Instantâneo', value: 48, amount: totalGrossRevenue * 0.48, color: '#10b981' },
-        { name: 'Cartão de Crédito', value: 34, amount: totalGrossRevenue * 0.34, color: '#3b82f6' },
-        { name: 'Cartão de Débito', value: 12, amount: totalGrossRevenue * 0.12, color: '#8b5cf6' },
-        { name: 'Dinheiro em Espécie', value: 6, amount: totalGrossRevenue * 0.06, color: '#f59e0b' },
-      ];
+      const netProfit = Math.max(0, totalRealizedRevenue - totalCommissions);
 
       return {
         totalGrossRevenue,
         totalRealizedRevenue,
-        pendingRevenue: totalGrossRevenue - totalRealizedRevenue,
+        pendingRevenue: Math.max(0, totalGrossRevenue - totalRealizedRevenue),
         totalVolume,
         overallTicketMedio,
         totalCommissions,
+        totalCardFees: 0,
         netProfit,
-        paymentMethods,
+        paymentMethods: [],
         timeline: simulatedData.timeline,
       };
     }
 
-    // Dados Reais (rateio multi-pro nas comandas fechadas + agendamentos descobertos)
+    // Dados Reais em centavos inteiros (comandas fechadas + agendamentos descobertos)
     const closedComandas = filteredComandas.filter((c) => c.status === 'fechada');
     const useComandaLedger =
       selectedCategory === 'all' &&
       (selectedStatus === 'all' || selectedStatus === 'concluido') &&
       closedComandas.length > 0;
 
-    const comandaRevenue = useComandaLedger
-      ? closedComandas.reduce((acc, c) => acc + getScopedComandaAmount(c), 0)
-      : 0;
+    let comandaRevenueCents = 0;
+    let totalCardFeesCents = 0;
+
+    if (useComandaLedger) {
+      closedComandas.forEach((c) => {
+        const scopedCents = toCents(getScopedComandaAmount(c));
+        comandaRevenueCents += scopedCents;
+        const feeCents = Math.max(0, toCents(c.cardFeeTotal || 0));
+        if (effectiveProId !== 'all') {
+          const totalCents = Math.max(1, toCents(c.total || 0));
+          totalCardFeesCents += Math.round((feeCents * scopedCents) / totalCents);
+        } else {
+          totalCardFeesCents += feeCents;
+        }
+      });
+    }
 
     const nonCancelledApps = filteredAppointments.filter((a) => a.status !== 'cancelado');
 
-    let uncoveredScheduledRevenue = 0;
-    let uncoveredRealizedRevenue = 0;
+    let uncoveredScheduledCents = 0;
+    let uncoveredRealizedCents = 0;
 
     nonCancelledApps.forEach((a) => {
-      if (useComandaLedger && isAppointmentCoveredByClosedComanda(a, closedComandas)) {
+      if (isAppointmentCoveredByClosedComanda(a, allClosedComandas)) {
         return;
       }
-      uncoveredScheduledRevenue += a.price || 0;
-      if (a.status === 'concluido' || a.paymentStatus === 'pago') {
-        uncoveredRealizedRevenue += a.price || 0;
+      const priceCents = toCents(a.price || 0);
+      uncoveredScheduledCents += priceCents;
+      if (a.paymentStatus === 'pago') {
+        uncoveredRealizedCents += priceCents;
       }
     });
 
-    const totalGrossRevenue = comandaRevenue + uncoveredScheduledRevenue;
-    const totalRealizedRevenue = comandaRevenue + uncoveredRealizedRevenue;
-    const pendingRevenue = Math.max(0, totalGrossRevenue - totalRealizedRevenue);
-    const totalVolume = nonCancelledApps.length || filteredComandas.length;
-    const overallTicketMedio = totalVolume > 0 ? totalGrossRevenue / totalVolume : 0;
+    const totalGrossRevenueCents = comandaRevenueCents + uncoveredScheduledCents;
+    const totalRealizedRevenueCents = comandaRevenueCents + uncoveredRealizedCents;
+    const pendingRevenueCents = Math.max(0, totalGrossRevenueCents - totalRealizedRevenueCents);
+    const totalVolume = nonCancelledApps.length || closedComandas.length;
+    const overallTicketMedio =
+      totalVolume > 0 ? fromCents(Math.round(totalRealizedRevenueCents / totalVolume)) : 0;
 
-    // Comissões reais
-    const totalCommissions = professionalMetrics.totalCommission;
-    const netProfit = Math.max(0, totalGrossRevenue - totalCommissions);
+    const totalCommissionsCents = toCents(professionalMetrics.totalCommission);
+    const netProfitCents = Math.max(
+      0,
+      totalRealizedRevenueCents - totalCommissionsCents - totalCardFeesCents
+    );
 
-    // Formas de pagamento reais
-    const counts: Record<string, number> = {
+    // Formas de pagamento reais com suporte completo a pagamentos divididos (payments[])
+    const methodCents: Record<PaymentMethodType, number> = {
       pix: 0,
       cartao_credito: 0,
       cartao_debito: 0,
@@ -808,86 +909,117 @@ export const ReportsManager: React.FC = () => {
     };
 
     closedComandas.forEach((c) => {
-      if (c.paymentMethod) {
-        counts[c.paymentMethod] = (counts[c.paymentMethod] || 0) + getScopedComandaAmount(c);
-      }
+      const breakdown = getPaymentBreakdownFromComanda(
+        c,
+        effectiveProId !== 'all' ? toCents(getScopedComandaAmount(c)) : undefined
+      );
+      (Object.keys(breakdown) as PaymentMethodType[]).forEach((m) => {
+        methodCents[m] += breakdown[m];
+      });
     });
 
-    const totalPaidMethods = Object.values(counts).reduce((a, b) => a + b, 0);
-    const paymentMethods = totalPaidMethods > 0
-      ? [
-          { name: 'PIX Instantâneo', value: Math.round(((counts.pix || 0) / totalPaidMethods) * 100), amount: counts.pix || 0, color: '#10b981' },
-          { name: 'Cartão de Crédito', value: Math.round(((counts.cartao_credito || 0) / totalPaidMethods) * 100), amount: counts.cartao_credito || 0, color: '#3b82f6' },
-          { name: 'Cartão de Débito', value: Math.round(((counts.cartao_debito || 0) / totalPaidMethods) * 100), amount: counts.cartao_debito || 0, color: '#8b5cf6' },
-          { name: 'Dinheiro em Espécie', value: Math.round(((counts.dinheiro || 0) / totalPaidMethods) * 100), amount: counts.dinheiro || 0, color: '#f59e0b' },
-        ].filter((item) => item.amount > 0 || item.value > 0)
-      : [];
+    const totalPaidCents = Object.values(methodCents).reduce((a, b) => a + b, 0);
+    const paymentMethods =
+      totalPaidCents > 0
+        ? [
+            {
+              name: 'PIX Instantâneo',
+              value: Math.round((methodCents.pix / totalPaidCents) * 100),
+              amount: fromCents(methodCents.pix),
+              color: '#10b981',
+            },
+            {
+              name: 'Cartão de Crédito',
+              value: Math.round((methodCents.cartao_credito / totalPaidCents) * 100),
+              amount: fromCents(methodCents.cartao_credito),
+              color: '#3b82f6',
+            },
+            {
+              name: 'Cartão de Débito',
+              value: Math.round((methodCents.cartao_debito / totalPaidCents) * 100),
+              amount: fromCents(methodCents.cartao_debito),
+              color: '#8b5cf6',
+            },
+            {
+              name: 'Dinheiro em Espécie',
+              value: Math.round((methodCents.dinheiro / totalPaidCents) * 100),
+              amount: fromCents(methodCents.dinheiro),
+              color: '#f59e0b',
+            },
+          ].filter((item) => item.amount > 0 || item.value > 0)
+        : [];
 
-    // Linha do tempo real diária
-    const map = new Map<string, { faturamento: number; faturamentoRealizado: number; volume: number }>();
-    const start = new Date(startDate + 'T00:00:00');
-    const end = new Date(endDate + 'T23:59:59');
-    const curr = new Date(start);
-
-    while (curr <= end) {
-      const dateStr = curr.toISOString().split('T')[0];
-      map.set(dateStr, { faturamento: 0, faturamentoRealizado: 0, volume: 0 });
-      curr.setDate(curr.getDate() + 1);
-    }
+    // Linha do tempo diária em America/Sao_Paulo e centavos inteiros
+    const map = new Map<
+      string,
+      { faturamentoCents: number; faturamentoRealizadoCents: number; volume: number }
+    >();
+    enumerateDateRange(startDate, endDate).forEach((dateStr) => {
+      map.set(dateStr, { faturamentoCents: 0, faturamentoRealizadoCents: 0, volume: 0 });
+    });
 
     if (selectedCategory === 'all') {
       filteredComandas.forEach((c) => {
-        if (c.status === 'cancelada') return;
-        const d = (c.closedAt || c.createdAt || '').slice(0, 10);
+        if (c.status === 'cancelada' || c.status === 'estornada') return;
+        const d = getComandaCashDate(c);
         if (d && map.has(d)) {
           const item = map.get(d)!;
-          const val = getScopedComandaAmount(c);
-          item.faturamento += val;
-          if (c.status === 'fechada') item.faturamentoRealizado += val;
+          const valCents = toCents(getScopedComandaAmount(c));
+          item.faturamentoCents += valCents;
+          if (c.status === 'fechada') item.faturamentoRealizadoCents += valCents;
           item.volume += 1;
         }
       });
     }
 
     filteredAppointments.forEach((a) => {
-      if (a.date && map.has(a.date) && a.status !== 'cancelado') {
+      const appDate = toStudioDateString(a.date);
+      if (appDate && map.has(appDate) && a.status !== 'cancelado') {
         if (
-          selectedCategory === 'all' &&
-          filteredComandas.length > 0 &&
-          (isAppointmentCoveredByClosedComanda(a, closedComandas) ||
-            (a.comandaId && filteredComandas.some((c) => c.id === a.comandaId && c.status !== 'cancelada')))
+          isAppointmentCoveredByClosedComanda(a, allClosedComandas) ||
+          (selectedCategory === 'all' &&
+            a.comandaId &&
+            filteredComandas.some(
+              (c) => c.id === a.comandaId && c.status !== 'cancelada' && c.status !== 'estornada'
+            ))
         ) {
           return;
         }
-        const item = map.get(a.date)!;
-        item.faturamento += a.price || 0;
-        if (a.status === 'concluido' || a.paymentStatus === 'pago') item.faturamentoRealizado += a.price || 0;
+        const item = map.get(appDate)!;
+        const priceCents = toCents(a.price || 0);
+        item.faturamentoCents += priceCents;
+        if (a.paymentStatus === 'pago') item.faturamentoRealizadoCents += priceCents;
         item.volume += 1;
       }
     });
 
     const dayNames = ['Dom', 'Seg', 'Ter', 'Qua', 'Qui', 'Sex', 'Sáb'];
     const timeline = Array.from(map.entries()).map(([date, val]) => {
-      const dObj = new Date(date + 'T00:00:00');
-      const dayName = dayNames[dObj.getDay()] || '';
+      const dow = getWeekdayFromDateString(date);
+      const dayName = dayNames[dow] || '';
+      const [, mm, dd] = date.split('-').map(Number);
+      const faturamento = fromCents(val.faturamentoCents);
+      const faturamentoRealizado = fromCents(val.faturamentoRealizadoCents);
       return {
         date,
-        label: `${dayName} ${dObj.getDate()}/${dObj.getMonth() + 1}`,
-        faturamento: val.faturamento,
-        faturamentoRealizado: val.faturamentoRealizado,
+        label: `${dayName} ${dd}/${mm}`,
+        faturamento,
+        faturamentoRealizado,
         volume: val.volume,
-        ticketMedio: val.volume > 0 ? Math.round(val.faturamento / val.volume) : 0,
+        ticketMedio:
+          val.volume > 0 ? fromCents(Math.round(val.faturamentoCents / val.volume)) : 0,
       };
     });
 
     return {
-      totalGrossRevenue,
-      totalRealizedRevenue,
-      pendingRevenue,
+      totalGrossRevenue: fromCents(totalGrossRevenueCents),
+      totalRealizedRevenue: fromCents(totalRealizedRevenueCents),
+      pendingRevenue: fromCents(pendingRevenueCents),
       totalVolume,
       overallTicketMedio,
-      totalCommissions,
-      netProfit,
+      totalCommissions: fromCents(totalCommissionsCents),
+      totalCardFees: fromCents(totalCardFeesCents),
+      netProfit: fromCents(netProfitCents),
       paymentMethods,
       timeline,
     };
@@ -895,20 +1027,35 @@ export const ReportsManager: React.FC = () => {
     simulatedData,
     filteredComandas,
     filteredAppointments,
+    allClosedComandas,
     professionalMetrics.totalCommission,
     startDate,
     endDate,
     selectedCategory,
     selectedStatus,
+    effectiveProId,
     getScopedComandaAmount,
   ]);
 
   // =========================================================================
-  // 4. HORÁRIOS DE PICO & RETENÇÃO DE CLIENTES
+  // 4. HORÁRIOS DE PICO & RETENÇÃO DE CLIENTES (SOMENTE DADOS REAIS)
   // =========================================================================
   const timeAndRetentionMetrics = useMemo(() => {
-    // Horários de 08:00 às 20:00
-    const hourSlots = ['08:00', '09:00', '10:00', '11:00', '12:00', '13:00', '14:00', '15:00', '16:00', '17:00', '18:00', '19:00', '20:00'];
+    const hourSlots = [
+      '08:00',
+      '09:00',
+      '10:00',
+      '11:00',
+      '12:00',
+      '13:00',
+      '14:00',
+      '15:00',
+      '16:00',
+      '17:00',
+      '18:00',
+      '19:00',
+      '20:00',
+    ];
     const hourlyCounts: Record<string, number> = {};
     hourSlots.forEach((h) => (hourlyCounts[h] = 0));
 
@@ -920,26 +1067,11 @@ export const ReportsManager: React.FC = () => {
       }
     });
 
-    const hasRealHourly = Object.values(hourlyCounts).some((v) => v > 0);
-    const hourlyData = hasRealHourly
-      ? hourSlots.map((h) => ({ hora: h, atendimentos: hourlyCounts[h] || 0 }))
-      : [
-          { hora: '08:00', atendimentos: 3 },
-          { hora: '09:00', atendimentos: 8 },
-          { hora: '10:00', atendimentos: 17 },
-          { hora: '11:00', atendimentos: 15 },
-          { hora: '12:00', atendimentos: 11 },
-          { hora: '13:00', atendimentos: 9 },
-          { hora: '14:00', atendimentos: 19 },
-          { hora: '15:00', atendimentos: 16 },
-          { hora: '16:00', atendimentos: 18 },
-          { hora: '17:00', atendimentos: 23 },
-          { hora: '18:00', atendimentos: 25 },
-          { hora: '19:00', atendimentos: 14 },
-          { hora: '20:00', atendimentos: 4 },
-        ];
+    const hourlyData = hourSlots.map((h) => ({
+      hora: h,
+      atendimentos: hourlyCounts[h] || 0,
+    }));
 
-    // Dias da semana (Seg a Dom)
     const weekDays = [
       { key: 1, name: 'Segunda', count: 0 },
       { key: 2, name: 'Terça', count: 0 },
@@ -952,30 +1084,15 @@ export const ReportsManager: React.FC = () => {
 
     filteredAppointments.forEach((a) => {
       if (a.status === 'cancelado' || !a.date) return;
-      const d = new Date(a.date + 'T00:00:00').getDay();
+      const d = getWeekdayFromDateString(a.date);
       const item = weekDays.find((x) => x.key === d);
       if (item) item.count += 1;
     });
 
-    const hasRealDays = weekDays.some((d) => d.count > 0);
-    const dayOfWeekData = hasRealDays
-      ? weekDays.map((d) => ({ dia: d.name, atendimentos: d.count }))
-      : [
-          { dia: 'Segunda', atendimentos: 14 },
-          { dia: 'Terça', atendimentos: 19 },
-          { dia: 'Quarta', atendimentos: 24 },
-          { dia: 'Quinta', atendimentos: 30 },
-          { dia: 'Sexta', atendimentos: 42 },
-          { dia: 'Sábado', atendimentos: 48 },
-          { dia: 'Domingo', atendimentos: 8 },
-        ];
-
-    // Retenção: Clientes Recorrentes vs Novos
-    const clientVisitMap = new Map<string, number>();
-    filteredAppointments.forEach((a) => {
-      if (!a.clientId) return;
-      clientVisitMap.set(a.clientId, (clientVisitMap.get(a.clientId) || 0) + 1);
-    });
+    const dayOfWeekData = weekDays.map((d) => ({
+      dia: d.name,
+      atendimentos: d.count,
+    }));
 
     let recurringCount = 0;
     let newCount = 0;
@@ -988,13 +1105,9 @@ export const ReportsManager: React.FC = () => {
       }
     });
 
-    if (activeClients.length === 0) {
-      recurringCount = 38;
-      newCount = 14;
-    }
-
-    const totalClientsBase = recurringCount + newCount || 1;
-    const retentionRate = Math.round((recurringCount / totalClientsBase) * 100);
+    const totalClientsBase = recurringCount + newCount;
+    const retentionRate =
+      totalClientsBase > 0 ? Math.round((recurringCount / totalClientsBase) * 100) : 0;
 
     return {
       hourlyData,
@@ -1193,23 +1306,32 @@ export const ReportsManager: React.FC = () => {
 
           {/* Filtros em Linha: Profissional, Categoria de Serviço e Status */}
           <div className="flex flex-wrap items-center gap-3 pt-2">
-            {/* Filtro Profissional */}
-            <div className="flex items-center gap-1.5 bg-slate-50 px-2.5 py-1 rounded-xl border border-slate-200">
-              <Users className="w-3.5 h-3.5 text-slate-400" />
-              <span className="text-[11px] font-bold text-slate-500">Profissional:</span>
-              <select
-                value={selectedProId}
-                onChange={(e) => setSelectedProId(e.target.value)}
-                className="bg-transparent font-bold text-xs text-slate-800 focus:outline-none cursor-pointer"
-              >
-                <option value="all">Todos ({activeProfessionals.length || 0})</option>
-                {activeProfessionals.map((p) => (
-                  <option key={p.id} value={p.id}>
-                    {p.name}
-                  </option>
-                ))}
-              </select>
-            </div>
+            {/* Filtro Profissional (bloqueado ao próprio ID para perfil profissional) */}
+            {currentRole === 'profissional' && currentProfessional ? (
+              <div className="flex items-center gap-1.5 bg-amber-50 px-2.5 py-1 rounded-xl border border-amber-200">
+                <Users className="w-3.5 h-3.5 text-amber-600" />
+                <span className="text-[11px] font-bold text-amber-800">
+                  Profissional: {currentProfessional.name}
+                </span>
+              </div>
+            ) : (
+              <div className="flex items-center gap-1.5 bg-slate-50 px-2.5 py-1 rounded-xl border border-slate-200">
+                <Users className="w-3.5 h-3.5 text-slate-400" />
+                <span className="text-[11px] font-bold text-slate-500">Profissional:</span>
+                <select
+                  value={effectiveProId}
+                  onChange={(e) => setSelectedProId(e.target.value)}
+                  className="bg-transparent font-bold text-xs text-slate-800 focus:outline-none cursor-pointer"
+                >
+                  <option value="all">Todos ({activeProfessionals.length || 0})</option>
+                  {activeProfessionals.map((p) => (
+                    <option key={p.id} value={p.id}>
+                      {p.name}
+                    </option>
+                  ))}
+                </select>
+              </div>
+            )}
 
             {/* Filtro Categoria */}
             <div className="flex items-center gap-1.5 bg-slate-50 px-2.5 py-1 rounded-xl border border-slate-200">
@@ -1248,10 +1370,12 @@ export const ReportsManager: React.FC = () => {
             </div>
 
             {/* Reset de Filtros */}
-            {(selectedProId !== 'all' || selectedCategory !== 'all' || selectedStatus !== 'all') && (
+            {((currentRole !== 'profissional' && selectedProId !== 'all') ||
+              selectedCategory !== 'all' ||
+              selectedStatus !== 'all') && (
               <button
                 onClick={() => {
-                  setSelectedProId('all');
+                  if (currentRole !== 'profissional') setSelectedProId('all');
                   setSelectedCategory('all');
                   setSelectedStatus('all');
                 }}
@@ -1377,7 +1501,7 @@ export const ReportsManager: React.FC = () => {
           </span>
         </div>
 
-        {/* KPI 6: Lucro Líquido do Studio (Após Comissões) */}
+        {/* KPI 6: Lucro Líquido do Studio (Após Comissões e Taxas) */}
         <div className="bg-white rounded-2xl border border-slate-200 p-4 shadow-2xs space-y-1">
           <div className="flex items-center justify-between text-slate-500">
             <span className="text-[10px] font-bold uppercase tracking-wider text-slate-500">
@@ -1392,6 +1516,7 @@ export const ReportsManager: React.FC = () => {
           </span>
           <span className="text-[11px] text-slate-500 block truncate font-mono">
             Comissões: {formatCurrency(revenueMetrics.totalCommissions)}
+            {revenueMetrics.totalCardFees > 0 ? ` • Taxas: ${formatCurrency(revenueMetrics.totalCardFees)}` : ''}
           </span>
         </div>
       </div>
@@ -2150,7 +2275,7 @@ export const ReportsManager: React.FC = () => {
                 {formatCurrency(revenueMetrics.netProfit)}
               </span>
               <p className="text-xs text-slate-500 leading-relaxed">
-                Resultado operacional do estabelecimento após dedução de todas as comissões pagas aos profissionais.
+                Resultado operacional em caixa após dedução das comissões ({formatCurrency(revenueMetrics.totalCommissions)}) e taxas de maquininha ({formatCurrency(revenueMetrics.totalCardFees)}).
               </p>
             </div>
           </div>
@@ -2328,7 +2453,7 @@ export const ReportsManager: React.FC = () => {
           startDate={startDate}
           endDate={endDate}
           dateRangeLabel={dateRangeLabel}
-          selectedProId={selectedProId}
+          selectedProId={effectiveProId}
           onNavigateToClients={() => setActiveTab('clientes')}
           onExportSuccess={(msg) => {
             setExportNotice(msg);

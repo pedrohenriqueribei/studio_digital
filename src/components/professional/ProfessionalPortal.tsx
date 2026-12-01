@@ -24,14 +24,23 @@ import {
   Users,
   AlertTriangle,
   UserCheck,
+  Wallet,
+  History,
 } from 'lucide-react';
 import { useApp } from '../../context/AppContext';
 import { Appointment, AppointmentStatus } from '../../types';
-import { getTodayDateString } from '../../utils/date';
+import {
+  addDaysToDate,
+  formatDateBR,
+  getCurrentMonthPrefix,
+  getTodayDateString,
+  toStudioDateString,
+} from '../../utils/date';
 import { slugify } from '../../utils/slugify';
 import { ClientsManager } from '../clients/ClientsManager';
 import { getClientTagConfig } from '../../utils/clientTags';
 import {
+  computeProfessionalCommissionBalances,
   computeProfessionalMonthMetrics,
   getComandaProfessionalSplit,
   resolveItemCommissionPercentage,
@@ -43,12 +52,12 @@ export const ProfessionalPortal: React.FC = () => {
     currentProfessional,
     activeAppointments,
     activeComandas,
+    activeCommissionPayouts,
     activeProfessionals,
     updateAppointmentStatus,
     openNewAppointmentModal,
     navigateTo,
     activeServices,
-    userRole,
     setSettingsSubTab,
     setSelectedProfessionalForAvailabilityId,
     setActiveTab,
@@ -72,44 +81,55 @@ export const ProfessionalPortal: React.FC = () => {
   const [dateFilter, setDateFilter] = useState<'today' | 'tomorrow' | 'week' | 'all'>('today');
   const [statusFilter, setStatusFilter] = useState<string>('all');
   const [copiedLink, setCopiedLink] = useState(false);
+  const [confirmCancelAppId, setConfirmCancelAppId] = useState<string | null>(null);
+  const [showPayoutsDrawer, setShowPayoutsDrawer] = useState(false);
 
   const todayStr = getTodayDateString();
-
-  // Calculate tomorrow
-  const tomorrowStr = useMemo(() => {
-    const d = new Date();
-    d.setDate(d.getDate() + 1);
-    return d.toISOString().split('T')[0];
-  }, []);
+  const tomorrowStr = useMemo(() => addDaysToDate(todayStr, 1), [todayStr]);
+  const weekEndStr = useMemo(() => addDaysToDate(todayStr, 6), [todayStr]);
 
   // Filter appointments for THIS professional only
   const myAppointments = useMemo(() => {
     if (!currentProfessional) return [];
-    return activeAppointments.filter((app) => {
-      // Must belong to this professional
-      if (app.professionalId !== currentProfessional.id) return false;
+    return activeAppointments
+      .filter((app) => {
+        if (app.professionalId !== currentProfessional.id) return false;
+        const appDate = toStudioDateString(app.date);
 
-      // Date filtering
-      if (dateFilter === 'today' && app.date !== todayStr) return false;
-      if (dateFilter === 'tomorrow' && app.date !== tomorrowStr) return false;
+        if (dateFilter === 'today' && appDate !== todayStr) return false;
+        if (dateFilter === 'tomorrow' && appDate !== tomorrowStr) return false;
+        if (dateFilter === 'week' && (appDate < todayStr || appDate > weekEndStr)) return false;
 
-      // Status filtering
-      if (statusFilter !== 'all' && app.status !== statusFilter) return false;
+        if (statusFilter !== 'all' && app.status !== statusFilter) return false;
+        return true;
+      })
+      .sort((a, b) => a.startTime.localeCompare(b.startTime));
+  }, [activeAppointments, currentProfessional, dateFilter, statusFilter, todayStr, tomorrowStr, weekEndStr]);
 
-      return true;
-    }).sort((a, b) => a.startTime.localeCompare(b.startTime));
-  }, [activeAppointments, currentProfessional, dateFilter, statusFilter, todayStr, tomorrowStr]);
-
-  // Performance and Commission metrics for this professional (reconciling unified comandas + service rates)
+  // Performance and Commission balances (Pending vs Paid vs Forecast)
   const stats = useMemo(() => {
     if (!currentProfessional) {
-      return { totalAppointments: 0, completed: 0, grossRevenue: 0, myCommissions: 0, rate: 0 };
+      return {
+        totalAppointments: 0,
+        completed: 0,
+        grossRevenue: 0,
+        myCommissions: 0,
+        pendingAmount: 0,
+        paidAmount: 0,
+        forecastAmount: 0,
+        pendingCount: 0,
+        rate: 0,
+      };
     }
 
-    const currentMonthPrefix = new Date().toISOString().slice(0, 7);
+    const currentMonthPrefix = getCurrentMonthPrefix();
     const proApps = activeAppointments.filter((a) => a.professionalId === currentProfessional.id);
-    const monthApps = proApps.filter((a) => a.date.startsWith(currentMonthPrefix) && a.status !== 'cancelado');
-    const completedApps = monthApps.filter((a) => a.status === 'concluido' || a.paymentStatus === 'pago');
+    const monthApps = proApps.filter(
+      (a) => toStudioDateString(a.date).startsWith(currentMonthPrefix) && a.status !== 'cancelado'
+    );
+    const completedApps = monthApps.filter(
+      (a) => a.status === 'concluido' || a.paymentStatus === 'pago'
+    );
 
     const monthMetrics = computeProfessionalMonthMetrics(
       currentProfessional.id,
@@ -119,6 +139,14 @@ export const ProfessionalPortal: React.FC = () => {
       activeProfessionals,
       currentMonthPrefix
     );
+
+    const allBalances = computeProfessionalCommissionBalances(
+      activeComandas,
+      activeAppointments,
+      activeServices,
+      activeProfessionals
+    );
+    const myBal = allBalances[currentProfessional.id];
 
     const effectiveRate =
       monthMetrics.grossRevenue > 0
@@ -130,9 +158,18 @@ export const ProfessionalPortal: React.FC = () => {
       completed: completedApps.length,
       grossRevenue: monthMetrics.grossRevenue,
       myCommissions: monthMetrics.commissionEarnings,
+      pendingAmount: myBal?.pendingAmount || 0,
+      paidAmount: myBal?.paidAmount || 0,
+      forecastAmount: myBal?.forecastAmount || 0,
+      pendingCount: myBal?.pendingCount || 0,
       rate: effectiveRate,
     };
   }, [activeAppointments, activeComandas, activeServices, activeProfessionals, currentProfessional]);
+
+  const myPayouts = useMemo(() => {
+    if (!currentProfessional) return [];
+    return activeCommissionPayouts.filter((p) => p.professionalId === currentProfessional.id);
+  }, [activeCommissionPayouts, currentProfessional]);
 
   const proSlug = currentProfessional?.slug || (currentProfessional ? slugify(currentProfessional.name) : '');
   const publicBookingUrl = typeof window !== 'undefined'
@@ -338,28 +375,40 @@ export const ProfessionalPortal: React.FC = () => {
           <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
             <div className="bg-white p-5 rounded-xl border border-slate-200 shadow-2xs">
               <div className="flex items-center justify-between text-xs text-slate-400 mb-1">
-                <span>Minhas Comissões (Mês)</span>
-                <DollarSign className="w-4 h-4 text-emerald-600" />
+                <span>Saldo a Receber</span>
+                <Wallet className="w-4 h-4 text-amber-600" />
               </div>
-              <p className="text-2xl font-extrabold text-slate-900 font-mono tabular-nums">
-                R$ {stats.myCommissions.toLocaleString('pt-BR', { minimumFractionDigits: 2 })}
+              <p className="text-2xl font-extrabold text-amber-700 font-mono tabular-nums">
+                R$ {stats.pendingAmount.toLocaleString('pt-BR', { minimumFractionDigits: 2 })}
               </p>
-              <div className="flex items-center gap-1 text-[11px] text-emerald-600 font-semibold mt-1">
-                <span>Média efetiva de {stats.rate}% (rateio de comandas + serviços)</span>
+              <div className="flex items-center justify-between gap-2 text-[11px] text-slate-500 mt-1">
+                <span>
+                  {stats.pendingCount} {stats.pendingCount === 1 ? 'item' : 'itens'} · Previsão R${' '}
+                  {stats.forecastAmount.toFixed(2)}
+                </span>
               </div>
             </div>
 
             <div className="bg-white p-5 rounded-xl border border-slate-200 shadow-2xs">
               <div className="flex items-center justify-between text-xs text-slate-400 mb-1">
-                <span>Atendimentos Concluídos</span>
-                <CheckCircle2 className="w-4 h-4 text-indigo-600" />
+                <span>Comissões no Mês / Recebido</span>
+                <DollarSign className="w-4 h-4 text-emerald-600" />
               </div>
               <p className="text-2xl font-extrabold text-slate-900 font-mono tabular-nums">
-                {stats.completed}
+                R$ {stats.myCommissions.toLocaleString('pt-BR', { minimumFractionDigits: 2 })}
               </p>
-              <span className="text-[11px] text-slate-500">
-                De {stats.totalAppointments} agendamentos no mês
-              </span>
+              <div className="flex items-center justify-between text-[11px] text-emerald-700 font-semibold mt-1">
+                <span>Já repassado: R$ {stats.paidAmount.toFixed(2)} ({stats.rate}%)</span>
+                {myPayouts.length > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => setShowPayoutsDrawer((v) => !v)}
+                    className="underline text-indigo-600 cursor-pointer"
+                  >
+                    {showPayoutsDrawer ? 'Ocultar' : 'Extrato'}
+                  </button>
+                )}
+              </div>
             </div>
 
             <div className="bg-white p-5 rounded-xl border border-slate-200 shadow-2xs">
@@ -370,7 +419,9 @@ export const ProfessionalPortal: React.FC = () => {
               <p className="text-2xl font-extrabold text-slate-900 font-mono tabular-nums">
                 R$ {stats.grossRevenue.toLocaleString('pt-BR', { minimumFractionDigits: 2 })}
               </p>
-              <span className="text-[11px] text-slate-500">Sua fatia líquida realizada no mês</span>
+              <span className="text-[11px] text-slate-500">
+                Sua fatia líquida em comandas fechadas ({stats.completed} concluídos)
+              </span>
             </div>
 
             <div className="bg-white p-5 rounded-xl border border-slate-200 shadow-2xs">
@@ -379,11 +430,56 @@ export const ProfessionalPortal: React.FC = () => {
                 <CalendarDays className="w-4 h-4 text-amber-500" />
               </div>
               <p className="text-2xl font-extrabold text-slate-900 font-mono tabular-nums">
-                {activeAppointments.filter((a) => a.professionalId === currentProfessional.id && a.date === todayStr).length}
+                {
+                  activeAppointments.filter(
+                    (a) =>
+                      a.professionalId === currentProfessional.id &&
+                      toStudioDateString(a.date) === todayStr
+                  ).length
+                }
               </p>
               <span className="text-[11px] text-slate-500">Na sua agenda pessoal</span>
             </div>
           </div>
+
+          {showPayoutsDrawer && myPayouts.length > 0 && (
+            <div className="bg-white rounded-2xl border border-slate-200 shadow-2xs overflow-hidden">
+              <div className="px-5 py-3.5 border-b border-slate-100 flex items-center justify-between bg-slate-50/70">
+                <div className="flex items-center gap-2 text-xs font-bold text-slate-800">
+                  <History className="w-4 h-4 text-emerald-600" />
+                  <span>Meus Repasses Recebidos ({myPayouts.length})</span>
+                </div>
+                <button
+                  onClick={() => setShowPayoutsDrawer(false)}
+                  className="text-xs text-slate-500 hover:text-slate-800 cursor-pointer"
+                >
+                  Fechar
+                </button>
+              </div>
+              <div className="divide-y divide-slate-100">
+                {myPayouts.map((pay) => (
+                  <div
+                    key={pay.id}
+                    className="px-5 py-3 flex items-center justify-between text-xs"
+                  >
+                    <div>
+                      <span className="font-semibold text-slate-800 block">
+                        Repasse via {pay.paymentMethod.toUpperCase()} ({pay.itemsCount}{' '}
+                        {pay.itemsCount === 1 ? 'item' : 'itens'})
+                      </span>
+                      <span className="text-[11px] text-slate-500">
+                        {formatDateBR(pay.paidAt)}
+                        {pay.reference ? ` · Ref.: ${pay.reference}` : ''}
+                      </span>
+                    </div>
+                    <span className="font-mono font-bold text-emerald-700">
+                      R$ {pay.totalAmount.toFixed(2)}
+                    </span>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
 
           {/* Main Agenda Section for this Specialist */}
           <div className="bg-white rounded-2xl border border-slate-200 shadow-2xs overflow-hidden">
@@ -683,11 +779,7 @@ export const ProfessionalPortal: React.FC = () => {
 
                       {app.status !== 'cancelado' && app.status !== 'concluido' && (
                         <button
-                          onClick={() => {
-                            if (confirm('Deseja marcar este agendamento como cancelado?')) {
-                              updateAppointmentStatus(app.id, 'cancelado', 'Cancelado pelo profissional responsável');
-                            }
-                          }}
+                          onClick={() => setConfirmCancelAppId(app.id)}
                           className="p-1.5 text-slate-400 hover:text-rose-600 hover:bg-rose-50 rounded-lg transition-colors cursor-pointer"
                           title="Cancelar agendamento"
                         >
@@ -711,6 +803,48 @@ export const ProfessionalPortal: React.FC = () => {
             </div>
           </div>
         </>
+      )}
+
+      {/* Inline Cancel Confirmation Modal */}
+      {confirmCancelAppId && (
+        <div className="fixed inset-0 bg-slate-900/50 backdrop-blur-xs flex items-center justify-center p-4 z-50">
+          <div className="bg-white rounded-2xl shadow-2xl border border-slate-200 max-w-sm w-full p-5 space-y-4">
+            <div className="flex items-center gap-3">
+              <div className="p-2 bg-rose-100 rounded-xl text-rose-700">
+                <AlertCircle className="w-5 h-5" />
+              </div>
+              <div>
+                <h4 className="text-sm font-bold text-slate-900">Cancelar Agendamento?</h4>
+                <p className="text-xs text-slate-500">
+                  Esta ação libera o horário e cancela a comanda aberta vinculada.
+                </p>
+              </div>
+            </div>
+            <div className="flex items-center justify-end gap-2 pt-2 border-t border-slate-100">
+              <button
+                type="button"
+                onClick={() => setConfirmCancelAppId(null)}
+                className="px-3.5 py-1.5 border border-slate-200 text-slate-600 hover:bg-slate-50 rounded-lg text-xs font-semibold cursor-pointer"
+              >
+                Manter
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  updateAppointmentStatus(
+                    confirmCancelAppId,
+                    'cancelado',
+                    'Cancelado pelo profissional responsável'
+                  );
+                  setConfirmCancelAppId(null);
+                }}
+                className="px-4 py-1.5 bg-rose-600 hover:bg-rose-700 text-white rounded-lg text-xs font-semibold cursor-pointer"
+              >
+                Confirmar Cancelamento
+              </button>
+            </div>
+          </div>
+        </div>
       )}
     </div>
   );
